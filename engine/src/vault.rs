@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     ptr, slice,
+    time::{Duration, Instant},
 };
 type Db = *mut c_void;
 extern "C" {
@@ -30,11 +31,14 @@ extern "C" {
     fn sqlite3_column_text(s: Db, i: c_int) -> *const u8;
     fn sqlite3_column_bytes(s: Db, i: c_int) -> c_int;
 }
-pub struct Vault(Db);
+pub struct Vault {
+    db: Db,
+    next_expiry: Instant,
+}
 impl Drop for Vault {
     fn drop(&mut self) {
         unsafe {
-            sqlite3_close(self.0);
+            sqlite3_close(self.db);
         }
     }
 }
@@ -52,7 +56,7 @@ impl Vault {
         let mut stmt = ptr::null_mut();
         unsafe {
             if sqlite3_prepare_v2(
-                self.0,
+                self.db,
                 sql.as_ptr().cast(),
                 sql.len() as i32,
                 &mut stmt,
@@ -99,41 +103,52 @@ impl Vault {
           "CREATE TRIGGER IF NOT EXISTS trim AFTER INSERT ON flows BEGIN DELETE FROM flows WHERE id<=NEW.id-4096; END"] { self.query(sql,&[])?; }
         Ok(())
     }
-    fn command(&self, name: &str, v: &Value) -> Result<Value, ()> {
-        let arg = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    fn expire(&mut self) -> Result<(), ()> {
+        let now = Instant::now();
+        if now >= self.next_expiry {
+            self.query("DELETE FROM flows WHERE at < unixepoch()-604800", &[])?;
+            self.query(
+                "UPDATE flows SET body=NULL WHERE body IS NOT NULL AND at < unixepoch()-3600",
+                &[],
+            )?;
+            self.next_expiry = now + Duration::from_secs(60);
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, name: &str, v: &Value) -> Result<Value, ()> {
+        self.expire()?;
+        let field = |k: &str| v.get(k).and_then(Value::as_str).ok_or(());
         match name {
-            "get" => Ok(json!(self
-                .query("SELECT v FROM prefs WHERE k=?", &[arg("k")])?
+            "rules" => Ok(json!(self
+                .query("SELECT v FROM prefs WHERE k='rules'", &[])?
                 .first()
                 .and_then(|r| r.first()))),
-            "set" => {
-                self.query(
-                    "INSERT OR REPLACE INTO prefs VALUES(?,?)",
-                    &[arg("k"), arg("v")],
-                )?;
+            "saveRules" => {
+                let rules = field("rules")?;
+                if !crate::Engine::default().set_rules(rules) {
+                    return Err(());
+                }
+                self.query("INSERT OR REPLACE INTO prefs VALUES('rules', ?)", &[rules])?;
                 Ok(json!(true))
             }
-            "add" => {
-                self.query("INSERT INTO flows(at,app,host,ip,proto,listed,state,hits) VALUES(unixepoch(),?,?,?,?,?,?,0)",&[arg("app"),arg("host"),arg("ip"),arg("proto"),arg("listed"),arg("state")])?;
-                Ok(json!(self.query("SELECT last_insert_rowid()", &[])?[0][0]))
-            }
-            "inspect" => {
-                self.query("UPDATE flows SET state=?,hits=max(hits,CAST(? AS INTEGER)),body=nullif(?,'') WHERE id=?",&[arg("state"),arg("hits"),arg("body"),arg("id")])?;
-                Ok(json!(true))
-            }
-            "expire" => {
-                self.query(
-                    "UPDATE flows SET body=NULL WHERE body IS NOT NULL AND at < unixepoch()-3600",
-                    &[],
-                )?;
-                self.query(
-                    "DELETE FROM flows WHERE at < unixepoch()-86400*CAST(? AS INTEGER)",
-                    &[arg("days")],
-                )?;
-                Ok(json!(true))
-            }
-            "purgeBodies" => {
-                self.query("UPDATE flows SET body=NULL WHERE body IS NOT NULL", &[])?;
+            "record" => {
+                let (app, host, ip, proto, listed) = (
+                    field("app")?,
+                    field("host")?,
+                    field("ip")?,
+                    field("proto")?,
+                    field("listed")?,
+                );
+                if app.len() > 512
+                    || host.len() > 253
+                    || ip.len() > 80
+                    || !matches!(proto, "TCP" | "UDP")
+                    || !matches!(listed, "0" | "1")
+                {
+                    return Err(());
+                }
+                self.query("INSERT INTO flows(at,app,host,ip,proto,listed,state,hits) VALUES(unixepoch(),?,?,?,?,?,'observed',0)", &[app,host,ip,proto,listed])?;
                 Ok(json!(true))
             }
             "snapshot" => Ok(json!({
@@ -155,7 +170,10 @@ pub unsafe extern "C" fn vault_open(path: *const c_char, key: *const u8) -> *mut
     if db.is_null() {
         return ptr::null_mut();
     }
-    let store = Box::new(Vault(db));
+    let store = Box::new(Vault {
+        db,
+        next_expiry: Instant::now(),
+    });
     if status != 0 || sqlite3_key(db, key, 32) != 0 || store.initialize().is_err() {
         return ptr::null_mut();
     }
@@ -169,7 +187,7 @@ pub unsafe extern "C" fn vault_free(p: *mut Vault) {
 }
 #[no_mangle]
 pub unsafe extern "C" fn vault_command(
-    p: &Vault,
+    p: &mut Vault,
     op: *const c_char,
     b: *const u8,
     n: usize,

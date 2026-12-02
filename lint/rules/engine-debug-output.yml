@@ -1,0 +1,10 @@
+id: engine-debug-output
+language: Rust
+files: ["engine/src/**/*.rs"]
+severity: error
+message: Keep inspection data out of debug output.
+rule:
+  kind: macro_invocation
+  has:
+    field: macro
+    regex: '(^|::)(dbg|println|eprintln|print|eprint)$'

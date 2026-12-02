@@ -1,0 +1,6 @@
+id: engine-debug-output
+valid:
+  - 'format!("count")'
+invalid:
+  - 'dbg!(value)'
+  - 'std::eprintln!("event")'

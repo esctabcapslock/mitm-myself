@@ -1,0 +1,9 @@
+included:
+  - macos
+only_rules:
+  - force_cast
+  - force_try
+  - force_unwrapping
+  - unused_capture_list
+  - unused_closure_parameter
+  - weak_delegate

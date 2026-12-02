@@ -1,0 +1,7 @@
+id: vault-debug-output
+valid:
+  - 'reply(false)'
+invalid:
+  - 'print(value)'
+  - 'debugPrint(value)'
+  - 'Swift.print(value)'

@@ -1,0 +1,10 @@
+id: vault-debug-output
+language: Swift
+files: ["macos/Vault/**/*.swift"]
+severity: error
+message: Keep vault data out of debug output.
+rule:
+  any:
+    - pattern: print($$$ARGS)
+    - pattern: debugPrint($$$ARGS)
+    - pattern: Swift.print($$$ARGS)
