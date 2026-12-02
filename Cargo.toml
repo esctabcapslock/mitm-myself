@@ -1,0 +1,7 @@
+[workspace]
+members = ["engine"]
+resolver = "2"
+[profile.release]
+panic = "abort"
+lto = "thin"
+strip = "debuginfo"
