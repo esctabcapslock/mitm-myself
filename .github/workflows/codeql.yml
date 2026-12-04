@@ -1,0 +1,41 @@
+name: CodeQL
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            runner: ubuntu-latest
+            build-mode: none
+          - language: rust
+            runner: ubuntu-latest
+            build-mode: none
+          - language: swift
+            runner: macos-15
+            build-mode: manual
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: matrix.language == 'swift'
+        run: |
+          brew install openssl@4 pkg-config sqlcipher
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@4)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - if: matrix.language == 'swift'
+        run: scripts/build-app.sh --local
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}

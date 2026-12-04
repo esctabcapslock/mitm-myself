@@ -1,0 +1,29 @@
+name: Build and test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          brew install openssl@4 pkg-config sqlcipher
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@4)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - run: scripts/build-app.sh --local
+      - run: scripts/test-helper.sh
+
+  secrets:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: brew install gitleaks
+      - run: gitleaks git --redact=100 .
