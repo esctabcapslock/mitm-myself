@@ -1,0 +1,14 @@
+"Change blocked domains" = "차단 도메인 변경";
+"Change inspected apps" = "검사 대상 앱 변경";
+"Change inspection rules" = "검사 규칙 변경";
+"Change replacement rules" = "텍스트 치환 규칙 변경";
+"Create a local certificate authority" = "로컬 CA 만들기";
+"Delete the contents of the vault" = "보관함 데이터 삭제";
+"Remove the local certificate authority" = "로컬 CA 제거";
+"Replace the local certificate authority" = "로컬 CA 교체";
+"Unlock the Vault with Touch ID" = "Touch ID로 보관함 잠금 해제";
+"View blocked domains" = "차단 도메인 보기";
+"View inspected apps" = "검사 대상 앱 보기";
+"View inspection rules" = "검사 규칙 보기";
+"View replacement rules" = "텍스트 치환 규칙 보기";
+"View the local certificate" = "로컬 인증서 보기";

@@ -6,11 +6,16 @@ use std::{
     slice,
 };
 
+/// A replacement would make the request body exceed 64 KiB.
+#[derive(Debug)]
+pub struct TooLarge;
+
 #[derive(Default)]
 pub struct Engine {
     include: HashSet<String>,
     exclude: HashSet<String>,
     patterns: Vec<Regex>,
+    replacements: Vec<(Regex, String)>,
 }
 
 fn valid_host(s: &str) -> bool {
@@ -22,6 +27,51 @@ fn valid_host(s: &str) -> bool {
                 && !p.ends_with('-')
                 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+/// Normalizes a user blocklist: one domain per line, `#` comments, at most 1,024 entries.
+/// Returns `None` if any line is not a DNS name with a dot.
+pub fn normalize_blocklist(source: &str) -> Option<String> {
+    if source.len() > 65_536 {
+        return None;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let name = line.trim_end_matches('.').to_ascii_lowercase();
+        if !name.contains('.') || !valid_host(&name) || name.parse::<std::net::IpAddr>().is_ok() {
+            return None;
+        }
+        names.insert(name);
+    }
+    (names.len() <= 1024).then(|| names.into_iter().collect::<Vec<_>>().join("\n"))
+}
+
+/// Normalizes the apps whose HTTPS traffic may be inspected: one signing identifier per line,
+/// at most 64 entries. Returns `None` if any line is not a plain identifier.
+pub fn normalize_apps(source: &str) -> Option<String> {
+    if source.len() > 65_536 {
+        return None;
+    }
+    let mut apps = std::collections::BTreeSet::new();
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.len() > 255
+            || !line
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        apps.insert(line.to_owned());
+    }
+    (apps.len() <= 64).then(|| apps.into_iter().collect::<Vec<_>>().join("\n"))
 }
 
 impl Engine {
@@ -100,6 +150,58 @@ impl Engine {
         true
     }
 
+    /// Loads `pattern => replacement` lines. Replacements are literal text.
+    pub fn set_replacements(&mut self, source: &str) -> bool {
+        if source.len() > 8192 {
+            return false;
+        }
+        let mut next = Vec::new();
+        for line in source.lines().filter(|line| !line.is_empty()) {
+            let Some((pattern, replacement)) = line.split_once(" => ") else {
+                return false;
+            };
+            if next.len() == 32 || pattern.len() > 512 || replacement.len() > 1024 {
+                return false;
+            }
+            let Ok(regex) = RegexBuilder::new(pattern)
+                .size_limit(128 * 1024)
+                .dfa_size_limit(64 * 1024)
+                .build()
+            else {
+                return false;
+            };
+            if regex.is_match("") {
+                return false;
+            }
+            next.push((regex, replacement.to_owned()));
+        }
+        self.replacements = next;
+        true
+    }
+
+    /// Applies the replacements to a UTF-8 body. `Ok(None)` means nothing changed or the body is
+    /// not text.
+    pub fn replace(&self, body: &[u8]) -> Result<Option<Vec<u8>>, TooLarge> {
+        let Ok(text) = std::str::from_utf8(body) else {
+            return Ok(None);
+        };
+        let mut current = std::borrow::Cow::Borrowed(text);
+        for (regex, replacement) in &self.replacements {
+            if let std::borrow::Cow::Owned(next) =
+                regex.replace_all(&current, regex::NoExpand(replacement))
+            {
+                if next.len() > 65_536 {
+                    return Err(TooLarge);
+                }
+                current = std::borrow::Cow::Owned(next);
+            }
+        }
+        Ok(match current {
+            std::borrow::Cow::Owned(next) => Some(next.into_bytes()),
+            std::borrow::Cow::Borrowed(_) => None,
+        })
+    }
+
     pub fn hits(&self, bytes: &[u8]) -> Option<u32> {
         if bytes.len() > 65536 {
             return None;
@@ -164,7 +266,14 @@ pub unsafe extern "C" fn engine_hits(p: &Engine, b: *const u8, n: usize) -> i32 
     }
     p.hits(slice::from_raw_parts(b, n)).map_or(-1, |v| v as i32)
 }
+pub mod certificate;
+pub mod http3;
+pub mod https;
+
+pub mod netstack;
+pub mod tls;
 mod vault;
 
 #[cfg(target_os = "macos")]
 mod macos_keychain;
+mod passphrase;

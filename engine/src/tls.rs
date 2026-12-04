@@ -1,0 +1,348 @@
+//! TLS sessions for inspected connections.
+use crate::certificate::Identity;
+use std::{
+    ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString},
+    io::{self, Read, Write},
+    net::TcpStream,
+    os::fd::AsRawFd,
+    ptr,
+};
+
+type Handle = *mut c_void;
+
+/// ALPN wire format for HTTP/1.1 only; HTTP/2 is refused.
+const HTTP_1_1: &[u8] = b"\x08http/1.1";
+
+#[link(name = "ssl")]
+extern "C" {
+    fn TLS_client_method() -> Handle;
+    fn TLS_server_method() -> Handle;
+    fn SSL_use_certificate_ASN1(tls: Handle, der: *const u8, length: c_int) -> c_int;
+    fn SSL_use_PrivateKey(tls: Handle, key: Handle) -> c_int;
+    fn SSL_check_private_key(tls: Handle) -> c_int;
+    fn SSL_shutdown(tls: Handle) -> c_int;
+    fn SSL_accept(tls: Handle) -> c_int;
+    fn SSL_CTX_new(method: Handle) -> Handle;
+    fn SSL_CTX_free(context: Handle);
+    fn SSL_CTX_set_verify(
+        context: Handle,
+        mode: c_int,
+        callback: Option<extern "C" fn(c_int, Handle) -> c_int>,
+    );
+    fn SSL_CTX_set_default_verify_paths(context: Handle) -> c_int;
+    fn SSL_CTX_load_verify_locations(
+        context: Handle,
+        file: *const c_char,
+        directory: *const c_char,
+    ) -> c_int;
+    fn SSL_CTX_set_alpn_protos(context: Handle, protos: *const u8, length: c_uint) -> c_int;
+    fn SSL_CTX_set_alpn_select_cb(
+        context: Handle,
+        callback: extern "C" fn(
+            Handle,
+            *mut *const u8,
+            *mut u8,
+            *const u8,
+            c_uint,
+            Handle,
+        ) -> c_int,
+        argument: Handle,
+    );
+    fn SSL_select_next_proto(
+        out: *mut *const u8,
+        out_length: *mut u8,
+        server: *const u8,
+        server_length: c_uint,
+        client: *const u8,
+        client_length: c_uint,
+    ) -> c_int;
+    fn SSL_CTX_ctrl(context: Handle, command: c_int, value: c_long, pointer: Handle) -> c_long;
+    fn SSL_new(context: Handle) -> Handle;
+    fn SSL_free(tls: Handle);
+    fn SSL_set_fd(tls: Handle, fd: c_int) -> c_int;
+    fn SSL_ctrl(tls: Handle, command: c_int, value: c_long, pointer: Handle) -> c_long;
+    fn SSL_get0_param(tls: Handle) -> Handle;
+    fn SSL_set1_host(tls: Handle, name: *const c_char) -> c_int;
+    fn SSL_connect(tls: Handle) -> c_int;
+    fn SSL_get_verify_result(tls: Handle) -> c_long;
+    fn SSL_get_error(tls: Handle, result: c_int) -> c_int;
+    fn SSL_read(tls: Handle, output: Handle, size: c_int) -> c_int;
+    fn SSL_write(tls: Handle, input: *const c_void, size: c_int) -> c_int;
+}
+
+#[link(name = "crypto")]
+extern "C" {
+    fn X509_VERIFY_PARAM_set_hostflags(param: Handle, flags: u32);
+    fn ERR_clear_error();
+    fn d2i_AutoPrivateKey(target: *mut Handle, input: *mut *const u8, length: c_long) -> Handle;
+    fn EVP_PKEY_free(key: Handle);
+}
+
+extern "C" fn select_http_1_1(
+    _tls: Handle,
+    out: *mut *const u8,
+    out_length: *mut u8,
+    client: *const u8,
+    client_length: c_uint,
+    _argument: Handle,
+) -> c_int {
+    const NEGOTIATED: c_int = 1;
+    const OK: c_int = 0;
+    const ALERT_FATAL: c_int = 2;
+    let selected = unsafe {
+        SSL_select_next_proto(
+            out,
+            out_length,
+            HTTP_1_1.as_ptr(),
+            HTTP_1_1.len() as c_uint,
+            client,
+            client_length,
+        )
+    };
+    if selected == NEGOTIATED {
+        OK
+    } else {
+        ALERT_FATAL
+    }
+}
+
+struct Owned(Handle, unsafe extern "C" fn(Handle));
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { self.1(self.0) }
+        }
+    }
+}
+
+// Also applies to the TLS session inside a QUIC handshake.
+fn install_identity(tls: Handle, identity: &Identity) -> io::Result<()> {
+    let invalid_identity =
+        || io::Error::new(io::ErrorKind::InvalidData, "Invalid TLS server identity");
+    let certificate = identity.certificate_der().map_err(|_| invalid_identity())?;
+    let certificate_len = certificate
+        .len()
+        .try_into()
+        .map_err(|_| invalid_identity())?;
+    let key = identity.key_der().map_err(|_| invalid_identity())?;
+    let key_len = key.0.len().try_into().map_err(|_| invalid_identity())?;
+    let mut key_bytes = key.0.as_ptr();
+    unsafe {
+        let key_handle = Owned(
+            d2i_AutoPrivateKey(ptr::null_mut(), &mut key_bytes, key_len),
+            EVP_PKEY_free,
+        );
+        if key_handle.0.is_null()
+            || key_bytes != key.0.as_ptr().wrapping_add(key.0.len())
+            || SSL_use_certificate_ASN1(tls, certificate.as_ptr(), certificate_len) != 1
+            || SSL_use_PrivateKey(tls, key_handle.0) != 1
+            || SSL_check_private_key(tls) != 1
+        {
+            return Err(invalid_identity());
+        }
+    }
+    Ok(())
+}
+
+fn origin_name(host: &str) -> io::Result<CString> {
+    if !crate::valid_host(host) || host.parse::<std::net::IpAddr>().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a DNS hostname",
+        ));
+    }
+    CString::new(host).map_err(io::Error::other)
+}
+
+fn configure_origin_trust(
+    context: &Owned,
+    ca_bundle: Option<&CStr>,
+    alpn: &[u8],
+) -> io::Result<()> {
+    const VERIFY_PEER: c_int = 1;
+    unsafe {
+        SSL_CTX_set_verify(context.0, VERIFY_PEER, None);
+        if SSL_CTX_set_alpn_protos(context.0, alpn.as_ptr(), alpn.len() as c_uint) != 0 {
+            return Err(io::Error::other("Could not configure upstream ALPN"));
+        }
+        let trust_loaded = match ca_bundle {
+            Some(file) => SSL_CTX_load_verify_locations(context.0, file.as_ptr(), ptr::null()),
+            None => SSL_CTX_set_default_verify_paths(context.0),
+        };
+        if trust_loaded != 1 {
+            return Err(io::Error::other("Could not configure upstream TLS trust"));
+        }
+    }
+    Ok(())
+}
+
+fn configure_origin_name(tls: Handle, name: &CStr) -> io::Result<()> {
+    const SET_SERVER_NAME: c_int = 55;
+    const NEVER_CHECK_SUBJECT: u32 = 0x20;
+    unsafe {
+        X509_VERIFY_PARAM_set_hostflags(SSL_get0_param(tls), NEVER_CHECK_SUBJECT);
+        if SSL_ctrl(tls, SET_SERVER_NAME, 0, name.as_ptr().cast_mut().cast()) != 1
+            || SSL_set1_host(tls, name.as_ptr()) != 1
+        {
+            return Err(io::Error::other("Could not configure upstream TLS session"));
+        }
+    }
+    Ok(())
+}
+
+pub struct TlsStream {
+    tls: Owned,
+    _socket: TcpStream,
+}
+
+impl TlsStream {
+    fn context(method: Handle) -> io::Result<Owned> {
+        const SET_MIN_PROTOCOL_VERSION: c_int = 123;
+        const TLS_1_2: c_long = 0x0303;
+        let context = unsafe { Owned(SSL_CTX_new(method), SSL_CTX_free) };
+        if context.0.is_null()
+            || unsafe {
+                SSL_CTX_ctrl(
+                    context.0,
+                    SET_MIN_PROTOCOL_VERSION,
+                    TLS_1_2,
+                    ptr::null_mut(),
+                )
+            } != 1
+        {
+            return Err(io::Error::other("Could not configure TLS context"));
+        }
+        Ok(context)
+    }
+
+    fn session(context: &Owned, socket: TcpStream) -> io::Result<Self> {
+        let tls = unsafe { Owned(SSL_new(context.0), SSL_free) };
+        if tls.0.is_null() || unsafe { SSL_set_fd(tls.0, socket.as_raw_fd()) } != 1 {
+            return Err(io::Error::other("Could not configure TLS session"));
+        }
+        Ok(Self {
+            tls,
+            _socket: socket,
+        })
+    }
+
+    /// Accepts a client handshake using an identity issued for the requested host.
+    pub fn accept(socket: TcpStream, identity: &Identity) -> io::Result<Self> {
+        unsafe {
+            ERR_clear_error();
+            let context = Self::context(TLS_server_method())?;
+            SSL_CTX_set_alpn_select_cb(context.0, select_http_1_1, ptr::null_mut());
+            let stream = Self::session(&context, socket)?;
+            let tls = stream.tls.0;
+            install_identity(tls, identity)?;
+            if SSL_accept(tls) != 1 {
+                return Err(io::Error::other("Client TLS handshake failed"));
+            }
+            Ok(stream)
+        }
+    }
+
+    /// Verifies the origin against OpenSSL's default trust paths or a supplied CA bundle.
+    /// The inspection CA must be kept out of that trust store.
+    pub fn connect(socket: TcpStream, host: &str, ca_bundle: Option<&CStr>) -> io::Result<Self> {
+        Self::connect_offering(socket, host, ca_bundle, HTTP_1_1)
+    }
+
+    fn connect_offering(
+        socket: TcpStream,
+        host: &str,
+        ca_bundle: Option<&CStr>,
+        alpn: &[u8],
+    ) -> io::Result<Self> {
+        let name = origin_name(host)?;
+        unsafe {
+            ERR_clear_error();
+            let context = Self::context(TLS_client_method())?;
+            configure_origin_trust(&context, ca_bundle, alpn)?;
+            let stream = Self::session(&context, socket)?;
+            let tls = stream.tls.0;
+            configure_origin_name(tls, &name)?;
+            let result = SSL_connect(tls);
+            let verification = SSL_get_verify_result(tls);
+            if verification != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Upstream certificate verification failed ({verification})"),
+                ));
+            }
+            if result != 1 {
+                return Err(io::Error::other("Upstream TLS handshake failed"));
+            }
+            Ok(stream)
+        }
+    }
+
+    /// Sends a TLS close notification.
+    pub fn finish(self) -> io::Result<()> {
+        let result = unsafe {
+            ERR_clear_error();
+            SSL_shutdown(self.tls.0)
+        };
+        if result < 0 {
+            return Err(io::Error::other("Could not close TLS session cleanly"));
+        }
+        Ok(())
+    }
+
+    fn transfer(&self, result: c_int, reading: bool) -> io::Result<usize> {
+        if result > 0 {
+            return Ok(result as usize);
+        }
+        match unsafe { SSL_get_error(self.tls.0, result) } {
+            2 | 3 => Err(io::ErrorKind::WouldBlock.into()),
+            6 if reading => Ok(0),
+            _ => Err(io::Error::other("TLS transfer failed")),
+        }
+    }
+}
+
+impl Read for TlsStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let limit = buffer.len().min(c_int::MAX as usize) as c_int;
+        let result = unsafe {
+            ERR_clear_error();
+            SSL_read(self.tls.0, buffer.as_mut_ptr().cast(), limit)
+        };
+        self.transfer(result, true)
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let limit = buffer.len().min(c_int::MAX as usize) as c_int;
+        let result = unsafe {
+            ERR_clear_error();
+            SSL_write(self.tls.0, buffer.as_ptr().cast(), limit)
+        };
+        self.transfer(result, false)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl TlsStream {
+    /// Test client that offers only the given ALPN list.
+    pub(crate) fn connect_offering_only(
+        socket: TcpStream,
+        host: &str,
+        ca_bundle: &CStr,
+        alpn: &[u8],
+    ) -> io::Result<Self> {
+        Self::connect_offering(socket, host, Some(ca_bundle), alpn)
+    }
+}

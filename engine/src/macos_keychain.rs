@@ -1,13 +1,6 @@
-//! Device-local Keychain access for the vault service.
-use crate::vault::{vault_open, Vault};
+//! Reads existing device-local Vault keys for migration.
 use std::{
-    ffi::{c_char, c_void, CStr, CString},
-    fs,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, PermissionsExt},
-    },
-    path::Path,
+    ffi::{c_char, c_void, CStr},
     ptr,
     sync::atomic::{compiler_fence, Ordering},
 };
@@ -22,7 +15,6 @@ extern "C" {
     fn CFDictionaryCreateMutable(allocator: Ref, capacity: isize, keys: Ref, values: Ref) -> Ref;
     fn CFDictionarySetValue(dict: Ref, key: Ref, value: Ref);
     fn CFStringCreateWithCString(allocator: Ref, text: *const c_char, encoding: u32) -> Ref;
-    fn CFDataCreate(allocator: Ref, bytes: *const u8, length: isize) -> Ref;
     fn CFDataGetLength(data: Ref) -> isize;
     fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFRelease(value: Ref);
@@ -33,15 +25,10 @@ extern "C" {
     static kSecClassGenericPassword: Ref;
     static kSecAttrService: Ref;
     static kSecAttrAccount: Ref;
-    static kSecAttrAccessible: Ref;
-    static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: Ref;
     static kSecAttrSynchronizable: Ref;
     static kSecUseDataProtectionKeychain: Ref;
-    static kSecValueData: Ref;
     static kSecReturnData: Ref;
     fn SecItemCopyMatching(query: Ref, result: *mut Ref) -> i32;
-    fn SecItemAdd(query: Ref, result: *mut Ref) -> i32;
-    fn SecRandomCopyBytes(random: Ref, length: usize, output: *mut u8) -> i32;
 }
 
 struct Owned(Ref);
@@ -99,7 +86,7 @@ unsafe fn query(service: &CStr) -> Option<Owned> {
     Some(dict)
 }
 
-unsafe fn load_key(service: &CStr, allow_create: bool) -> Option<Key> {
+unsafe fn load_key(service: &CStr) -> Option<Key> {
     let lookup = query(service)?;
     CFDictionarySetValue(lookup.0, kSecReturnData, kCFBooleanTrue);
     let mut result = ptr::null();
@@ -114,53 +101,18 @@ unsafe fn load_key(service: &CStr, allow_create: bool) -> Option<Key> {
             ptr::copy_nonoverlapping(CFDataGetBytePtr(data.0), key.0.as_mut_ptr(), 32);
             Some(key)
         }
-        -25300 if allow_create => {
-            if SecRandomCopyBytes(ptr::null(), 32, key.0.as_mut_ptr()) != 0 {
-                return None;
-            }
-            let add = query(service)?;
-            let data = Owned::new(CFDataCreate(ptr::null(), key.0.as_ptr(), 32))?;
-            CFDictionarySetValue(add.0, kSecValueData, data.0);
-            CFDictionarySetValue(
-                add.0,
-                kSecAttrAccessible,
-                kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            );
-            match SecItemAdd(add.0, ptr::null_mut()) {
-                0 => Some(key),
-                -25299 => load_key(service, false),
-                _ => None,
-            }
-        }
         _ => None,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn macos_vault_open(
-    base: *const c_char,
-    service: *const c_char,
-) -> *mut Vault {
-    let open = || {
-        if base.is_null() || service.is_null() {
-            return None;
-        }
-        let service = CStr::from_ptr(service);
-        let id = service.to_str().ok()?;
-        if id.is_empty() || id == "." || id == ".." || id.contains('/') {
-            return None;
-        }
-        let dir = Path::new(std::ffi::OsStr::from_bytes(CStr::from_ptr(base).to_bytes())).join(id);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .ok()?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok()?;
-        let file = dir.join("vault.db");
-        let key = load_key(service, !file.try_exists().ok()?)?;
-        let path = CString::new(file.as_os_str().as_bytes()).ok()?;
-        Some(vault_open(path.as_ptr(), key.0.as_ptr()))
+pub unsafe extern "C" fn macos_vault_legacy_key(service: *const c_char, output: *mut u8) -> bool {
+    if service.is_null() || output.is_null() {
+        return false;
+    }
+    let Some(key) = load_key(CStr::from_ptr(service)) else {
+        return false;
     };
-    open().unwrap_or(ptr::null_mut())
+    ptr::copy_nonoverlapping(key.0.as_ptr(), output, key.0.len());
+    true
 }
