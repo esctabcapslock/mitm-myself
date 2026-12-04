@@ -16,5 +16,5 @@ ast-grep test --skip-snapshot-tests
 mkdir -p build/module-cache
 flags=(-typecheck -swift-version 6 -strict-concurrency=complete -warnings-as-errors -module-cache-path build/module-cache)
 swiftc "${flags[@]}" -import-objc-header native/Engine.h macos/Vault/{Protocol,Network,Passphrase,TouchID,main}.swift
-swiftc "${flags[@]}" macos/Vault/{Protocol,Client}.swift macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{Dashboard,HelperLink,MonitoringInstaller}.swift
 swiftc "${flags[@]}" -import-objc-header native/Engine.h macos/Helper/*.swift macos/Shared/{FdTransfer,HelperProtocol,ServerName}.swift
+swiftc "${flags[@]}" macos/Vault/{Protocol,Client}.swift macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,InspectionModel,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift

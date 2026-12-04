@@ -1,5 +1,6 @@
 [workspace]
-members = ["engine"]
+members = ["dashboard", "engine"]
+default-members = ["engine"]
 resolver = "2"
 [profile.release]
 panic = "abort"

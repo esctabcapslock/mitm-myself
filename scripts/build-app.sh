@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 
 mkdir -p build
 log_file=$(mktemp build/app-build.log.XXXXXX)
+app_name=mitm-myself
 staging=
 finish_build() {
     local result=$?
@@ -14,9 +15,9 @@ finish_build() {
         cat "$log_file" >&3
         printf 'App build failed. Log: %s\n' "$log_file" >&3
     elif grep -qi 'warning:' "$log_file"; then
-        printf 'Built build/mitm-myself.app with warnings. Log: %s\n' "$log_file" >&3
+        printf 'Built build/%s.app with warnings. Log: %s\n' "$app_name" "$log_file" >&3
     else
-        printf 'Built build/mitm-myself.app\n' >&3
+        printf 'Built build/%s.app\n' "$app_name" >&3
     fi
     return "$result"
 }
@@ -25,21 +26,30 @@ trap finish_build EXIT
 
 local_build=false
 if [[ ${1:-} == --local ]]; then
+    shift
     local_build=true
     export VAULT_CLIENT_REQUIREMENT='@enclosing-app'
 else
     : "${VAULT_SERVICE_REQUIREMENT:?Set the code signing requirement for the vault service}"
 fi
+if (( $# )); then
+    echo "Usage: scripts/build-app.sh [--local]" >&2
+    exit 2
+fi
+app_name=mitm-myself
 scripts/build-vault.sh
 scripts/build-helper.sh
 staging=$(mktemp -d build/.app-staging.XXXXXX)
 bundle="$staging/mitm-myself.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/XPCServices" "$bundle/Contents/Resources"
 ditto build/mitm-myself-helper "$bundle/Contents/Resources/mitm-myself-helper"
-swiftc -swift-version 6 -target "$(uname -m)-apple-macos13.0" \
+cargo build --release --locked -p mitm-myself-dashboard
+ditto target/release/mitm-myself-dashboard "$bundle/Contents/MacOS/mitm-myself"
+mkdir -p "$bundle/Contents/Frameworks"
+swiftc -O -swift-version 6 -target "$(uname -m)-apple-macos13.0" -emit-library \
     -module-cache-path build/module-cache macos/Vault/{Protocol,Client}.swift \
-    macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{Dashboard,HelperLink,MonitoringInstaller}.swift \
-    -o "$bundle/Contents/MacOS/mitm-myself"
+    macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,InspectionModel,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift \
+    -o "$bundle/Contents/Frameworks/libVaultBridge.dylib"
 ditto build/org.mitmmyself.Vault.xpc "$bundle/Contents/XPCServices/org.mitmmyself.Vault.xpc"
 if [[ "$local_build" == true ]]; then
     service="$bundle/Contents/XPCServices/org.mitmmyself.Vault.xpc"
@@ -77,10 +87,11 @@ with open(sys.argv[1], "wb") as output:
     }, output)
 PY
 if [[ "$local_build" == true ]]; then
+    codesign --force --sign - "$bundle/Contents/Frameworks/libVaultBridge.dylib"
     codesign --force --sign - "$bundle"
     codesign --verify --deep --strict "$bundle"
 fi
-python3 - "$bundle" build/mitm-myself.app <<'PY'
+python3 - "$bundle" "build/$app_name.app" <<'PY'
 import ctypes
 import os
 from pathlib import Path

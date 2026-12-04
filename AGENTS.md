@@ -1,6 +1,7 @@
 # Project guidelines
 
 - Keep identifying data out of Git, including usernames, computer names, local paths outside the repo, real network logs, and personal rules. Use synthetic examples.
+- Agents who edit and commit must add a `Co-authored-by` trailer with their no-reply address.
 - Write all Git-tracked content in English.
 - Design UI around user workflows, with clear actions, feedback, and error recovery.
 - Minimize layout shifts by reserving space for transient UI such as warnings and loading indicators.

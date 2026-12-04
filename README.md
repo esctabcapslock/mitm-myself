@@ -2,6 +2,14 @@
 
 mitm-myself is a macOS network privacy tool in development. It shows which apps connect to which hosts and IPs, identifies known trackers, and checks outbound HTTPS requests for user-defined patterns.
 
+## Preview the cross-platform dashboard
+
+```sh
+cargo run --release --locked -p mitm-myself-dashboard
+```
+
+The egui dashboard samples system interface throughput without administrator access. It requires Rust 1.95 or later. On Linux, use a Wayland or X11 session with a compatible GPU driver. The totals exclude loopback and can count the same traffic on multiple interfaces. Korean labels use an installed Korean font. On macOS, the same app provides monitoring, connection history, blocking, and HTTPS inspection through the build below.
+
 ## Build and run on macOS
 
 From the repository root:
@@ -29,4 +37,4 @@ For the first session, select **Set Up Monitoring** and approve the macOS admini
 - **HTTPS inspection.** Configure trust for the local certificate, then turn on **Enable HTTPS Inspection** in the **HTTPS Inspection** tab. Keep the dashboard open and the vault unlocked. Eligible apps are inspected unless added to **Inspection Exceptions**. Inspection covers public port 443 for the installing user. The TCP relay uses HTTP/1.1 over IPv4. HTTP/3 over UDP supports IPv4 and IPv6 when the app and hostname can be identified. Live HTTP/3 verification is pending.
 - **Request rules and private storage.** Regex rules check outbound HTTP/1.1 requests and HTTP/3 request and response bodies. Replacement rules rewrite eligible HTTP/1.1 request bodies. The SQLCipher vault stores history, rules, and match counts. It keeps up to 4,096 connections and prunes records older than seven days during use.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation details and build options. Run `scripts/test-helper.sh` to test the helper without root. Signed-app relay verification and a Linux adapter are deferred.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation details and build options. Run `scripts/test-helper.sh` to test the helper without root. Signed-app relay verification and a Linux capture adapter are pending.

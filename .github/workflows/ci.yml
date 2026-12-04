@@ -18,6 +18,14 @@ jobs:
       - run: scripts/build-app.sh --local
       - run: scripts/test-helper.sh
 
+  linux-dashboard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p mitm-myself-dashboard
+
   secrets:
     runs-on: macos-15
     steps:

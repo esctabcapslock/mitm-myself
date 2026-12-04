@@ -12,7 +12,9 @@
 - The dashboard talks to the helper over a unix socket owned by the chosen user (mode 0600). The helper checks the peer's user ID and its signing requirement from the audit token. For an inspected flow, the helper sends the client socket with `SCM_RIGHTS`. The dashboard calls the vault, which opens the origin socket and runs the Rust relay. The CA key never leaves the vault.
 - Origin servers are verified against the trusted roots exported by the vault service, minus the inspection CA.
 - For identifiable HTTP/3 flows, the helper applies app exceptions and domain rules, then passes a UDP socket to the vault. The vault terminates QUIC and opens a separate HTTP/3 connection to the original IP with hostname verification. HTTP/3 bodies can be checked for matches. Datagrams with no inspectable ClientHello are forwarded to the original destination.
-- Pending: verification with pf on a real network, and of the vault relay in a signed app. Linux adapter is deferred.
+- The egui dashboard uses wgpu and samples interface byte counters through `/proc/net/dev` on Linux and `netstat` on macOS. It excludes loopback traffic and keeps recent rates in memory.
+- The macOS app is the egui dashboard. It uses a bundled Swift bridge for the signed XPC vault, helper lifecycle, and control socket. The vault owns password validation, Touch ID, and storage.
+- Pending: Linux connection capture, app attribution, and inspection. macOS still needs signed-app relay verification.
 
 ## Component diagram
 
