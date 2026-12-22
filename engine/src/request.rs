@@ -43,7 +43,7 @@ static BUFFERED: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Budget(usize);
 
 impl Budget {
-    fn take(&mut self, bytes: usize) -> bool {
+    pub(crate) fn take(&mut self, bytes: usize) -> bool {
         let mut used = BUFFERED.load(Ordering::Relaxed);
         loop {
             if used.saturating_add(bytes) > BUFFER_BUDGET {

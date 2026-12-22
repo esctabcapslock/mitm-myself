@@ -12,11 +12,13 @@ use std::{
     time::Duration,
 };
 
-/// Relays one exchange between an intercepted client socket and its origin socket.
-/// The inspector receives the bounded plaintext request and may return a replacement body.
+/// Relays one connection between an intercepted client socket and its origin socket.
+/// The inspector receives each bounded plaintext request and may return a replacement body.
 /// Its flag is true when only part of the request could be shown to it (streamed or undecodable
 /// body), so it can refuse the request instead of letting rules be bypassed.
 /// The forwarded request keeps its other headers and gets a matching Content-Length.
+/// Apps that offer h2 are relayed over HTTP/2, one inspection per stream; others make one
+/// HTTP/1.1 exchange.
 /// Returns the bytes sent to and received from the origin and its TLS session.
 pub fn relay(
     client: TcpStream,
@@ -25,11 +27,14 @@ pub fn relay(
     port: u16,
     identity: &Identity,
     ca_bundle: Option<&CStr>,
-    inspect: impl FnOnce(&[u8], bool) -> io::Result<Option<Vec<u8>>>,
+    mut inspect: impl FnMut(&[u8], bool) -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<Transfer> {
     for socket in [&client, &origin] {
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+    }
+    if crate::http2::offers_h2(&client).map_err(stage("app TLS"))? {
+        return crate::http2::relay(client, origin, host, port, identity, ca_bundle, inspect);
     }
     // The sockets are shared with the TLS streams, so timeouts can be relaxed later.
     let (client_control, origin_control) = (client.try_clone()?, origin.try_clone()?);
@@ -108,6 +113,8 @@ pub fn relay(
         received,
         tls: upstream.description(),
         partial,
+        protocol: "HTTP/1.1",
+        refused: None,
     })
 }
 
@@ -116,22 +123,24 @@ fn stage(step: &'static str) -> impl Fn(io::Error) -> io::Error {
     move |error| io::Error::new(error.kind(), format!("{step}: {error}"))
 }
 
-/// What one relayed exchange moved, and the TLS session the origin negotiated.
+/// What one relayed connection moved, and the TLS session the origin negotiated.
 pub struct Transfer {
     pub sent: u64,
     pub received: u64,
     pub tls: Option<String>,
-    /// The body was streamed or could not be decoded, so rules saw only part of it.
+    /// A body was streamed or could not be decoded, so rules saw only part of it.
     pub partial: bool,
+    /// HTTP version spoken with the app.
+    pub protocol: &'static str,
+    /// Why the inspector refused a stream, when others on the connection may have gone on.
+    pub refused: Option<String>,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const H2: &[u8] = b"\x02h2";
-
-    fn pem(der: &[u8]) -> String {
+    pub(crate) fn pem(der: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut text = String::from("-----BEGIN CERTIFICATE-----\n");
@@ -308,12 +317,5 @@ mod tests {
             outcome.forwarded.unwrap(),
             b"POST /a HTTP/1.1\r\nHost: example.org\r\nContent-Length: 24\r\nConnection: close\r\n\r\nname=ann&token=REDACTED!"
         );
-    }
-
-    #[test]
-    fn relay_refuses_clients_that_offer_only_h2() {
-        let outcome = exchange(H2, GET, "");
-        assert!(outcome.reply.is_err());
-        assert!(outcome.inspected.is_none());
     }
 }

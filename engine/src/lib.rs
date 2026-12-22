@@ -278,6 +278,7 @@ pub unsafe extern "C" fn engine_hits(p: &Engine, b: *const u8, n: usize) -> i32 
     p.hits(slice::from_raw_parts(b, n)).map_or(-1, |v| v as i32)
 }
 pub mod certificate;
+mod http2;
 pub mod http3;
 pub mod https;
 

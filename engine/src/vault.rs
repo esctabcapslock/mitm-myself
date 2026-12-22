@@ -526,6 +526,17 @@ pub struct HttpsExchange {
     origin_ip: Option<String>,
 }
 
+/// Applies replacement rules to the body of one captured request.
+fn replace_body(inspection: &crate::Engine, request: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+    let body = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(request.len(), |end| end + 4);
+    inspection
+        .replace(&request[body..])
+        .map_err(|_| std::io::Error::other("Replacement exceeds the request limit"))
+}
+
 /// Called once the request is captured, so the connection shows up before its response ends.
 type RequestSeen = unsafe extern "C" fn(*mut c_void, *const c_char, i64, *const c_char);
 
@@ -545,6 +556,9 @@ impl HttpsExchange {
         };
         let ip = peer.ip().to_string();
         self.origin_ip = Some(ip.clone());
+        // An HTTP/2 connection carries several requests: one row, with hits added up and the
+        // first request kept for viewing.
+        let mut total_hits: Option<u32> = None;
         let result = crate::https::relay(
             client,
             origin,
@@ -561,6 +575,13 @@ impl HttpsExchange {
                     ));
                 }
                 let hits = inspection.hits(request);
+                total_hits = match (total_hits, hits) {
+                    (Some(total), Some(hits)) => Some(total.saturating_add(hits)),
+                    (total, hits) => total.or(hits),
+                };
+                if self.body.is_some() {
+                    return replace_body(&inspection, request);
+                }
                 let preview = crate::preview::request_preview(request);
                 if let Some((callback, context)) = seen {
                     let text = |value: &str| CString::new(value.replace('\0', "\u{FFFD}")).ok();
@@ -576,26 +597,29 @@ impl HttpsExchange {
                         }
                     }
                 }
-                self.observed = Some((ip, hits));
                 self.body = Some(preview);
-                let body = request
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map_or(request.len(), |end| end + 4);
-                inspection
-                    .replace(&request[body..])
-                    .map_err(|_| std::io::Error::other("Replacement exceeds the request limit"))
+                replace_body(&inspection, request)
             },
         );
+        if self.body.is_some() {
+            self.observed = Some((ip, total_hits));
+        }
         match result {
             Ok(transfer) => {
                 self.usage = (transfer.sent, transfer.received);
+                if let (Some(reason), None) = (&transfer.refused, &self.observed) {
+                    self.failure = Some(reason.chars().take(160).collect());
+                    return false;
+                }
                 let mut detail = match transfer.tls {
-                    Some(tls) => format!("HTTP/1.1 · {tls}"),
-                    None => "HTTP/1.1".to_owned(),
+                    Some(tls) => format!("{} · {tls}", transfer.protocol),
+                    None => transfer.protocol.to_owned(),
                 };
                 if transfer.partial {
                     detail.push_str(" · body not fully inspected");
+                }
+                if transfer.refused.is_some() {
+                    detail.push_str(" · some requests refused");
                 }
                 self.detail = Some(detail);
                 true
@@ -604,7 +628,7 @@ impl HttpsExchange {
                 let reason: String = error.to_string().chars().take(160).collect();
                 if self.observed.is_some() {
                     // The request was inspected; the exchange stopped afterwards.
-                    self.detail = Some(format!("HTTP/1.1 · stopped: {reason}"));
+                    self.detail = Some(format!("stopped: {reason}"));
                 }
                 self.failure = Some(reason);
                 false

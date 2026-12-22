@@ -40,7 +40,7 @@ fn client_crypto(datagram: &[u8]) -> Option<(&[u8], Vec<CryptoFragment>)> {
     Some((destination, crypto_frames(plaintext)?))
 }
 
-fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
+pub(crate) fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
     let (prefix, suffix) = bytes.split_at_checked(length)?;
     *bytes = suffix;
     Some(prefix)
@@ -194,7 +194,7 @@ impl ClientHello {
     }
 }
 
-fn length_prefixed<'a>(bytes: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
+pub(crate) fn length_prefixed<'a>(bytes: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
     let length = take(bytes, width)?
         .iter()
         .fold(0usize, |value, byte| value << 8 | usize::from(*byte));

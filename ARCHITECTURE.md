@@ -1,8 +1,8 @@
 # Architecture
 
 - Rust core: domain matching, bounded regex inspection, IP and protocol stats, and one SQLCipher database behind a C interface.
-- Rust owns the macOS vault, validation, and retention. The service uses Argon2id and AES-GCM to protect a random database key with a user-set password. Swift bridges XPC and user authentication. Stores up to 4,096 connection records for seven days. Request text is not kept for long: an inspected HTTP/1.1 request (up to 64 KiB shown, as received, including any credentials) is stored encrypted in the vault, only the newest 150 are kept, each for at most 10 minutes, and its row appears when the request arrives, before the response ends. Bodies up to 32 MiB, including chunked ones, are inspected whole. A larger body is streamed without being inspected, and a request that is only partly inspected is refused if any rule is set. Rust generates the local root with OpenSSL and stores its key in the vault.
-- The Rust HTTPS relay handles one HTTP/1.1 request per connection with two TLS sessions. ALPN is limited to HTTP/1.1. Rust inspects the request and records the destination IP, match count, negotiated TLS session, and the short-lived request text described above.
+- Rust owns the macOS vault, validation, and retention. The service uses Argon2id and AES-GCM to protect a random database key with a user-set password. Swift bridges XPC and user authentication. Stores up to 4,096 connection records for seven days. Request text is not kept for long: an inspected HTTP/1.1 or HTTP/2 request (up to 64 KiB shown, as received, including any credentials) is stored encrypted in the vault, only the newest 150 are kept, each for at most 10 minutes, and its row appears when the request arrives, before the response ends. Bodies up to 32 MiB, including chunked ones, are inspected whole. A larger body is streamed without being inspected, and a request that is only partly inspected is refused if any rule is set. Rust generates the local root with OpenSSL and stores its key in the vault.
+- The Rust HTTPS relay uses two TLS sessions. It peeks at the ClientHello: apps that offer h2 get HTTP/2 with rustls and hyper, and each stream is inspected before it is sent to the origin over HTTP/2 or, if the origin only speaks it, HTTP/1.1. Other apps get one HTTP/1.1 request per connection over OpenSSL. A stream whose authority is not the inspected host gets 421, and a refused stream is reset while the rest of the connection goes on. Rust records the destination IP, match count summed over the connection, negotiated TLS session, and the short-lived text of the first request.
 - Replacement rules (`pattern => replacement`) live in the vault. The relay applies them to the UTF-8 request body after inspection counts matches on the original, then rewrites `Content-Length`. Headers, non-text bodies, and bodies that would grow past 64 KiB are not rewritten.
 - A root helper (`macos/Helper`) redirects TCP port 443 traffic with pf. It needs no entitlement, provisioning profile, or change to SIP or AMFI. It loads rules into one anchor under `com.apple/`, which the default ruleset already evaluates, and redirects only the chosen user's traffic to loopback listeners. Its own traffic runs as root and is not redirected. A watchdog process removes the anchor and releases the pf token even if the helper is killed.
 - The helper finds the app and the original destination with libproc. The app's socket carries the destination it connected to, and its signing identifier names the app. If no socket matches, the helper resets the connection.
@@ -53,9 +53,11 @@ flowchart TD
     Opt -->|no| Pass
     Opt -->|yes| Hand[Pass the client socket<br/>to the dashboard]
     Hand --> Vault[Vault opens origin socket,<br/>runs HTTPS relay]
-    Vault --> Alpn{Client offers<br/>http/1.1 in ALPN?}
-    Alpn -->|no, h2 only| Fail[Handshake fails]
-    Alpn -->|yes| Trust{Client trusts<br/>local CA?}
+    Vault --> Alpn{Client offers<br/>h2 in ALPN?}
+    Alpn -->|yes| H2[HTTP/2 relay,<br/>per-stream inspection]
+    Alpn -->|no| H1[HTTP/1.1 relay]
+    H2 --> Trust{Client trusts<br/>local CA?}
+    H1 --> Trust
     Trust -->|no, pinned or own store| Fail
     Trust -->|yes| Inspect[Inspect, replace,<br/>forward, record]
 ```
@@ -71,12 +73,12 @@ sequenceDiagram
     Helper->>Helper: Find app, read server name
     Helper->>Dash: Event and client socket
     Dash->>Vault: relayHttps with the socket
-    Vault->>Origin: Open socket, TLS with ALPN http/1.1, verify chain and host
     App->>Vault: ClientHello offering h2 and http/1.1
-    Vault-->>App: Leaf cert from local CA, ALPN http/1.1
-    App->>Vault: HTTP/1.1 request
-    Vault->>Origin: Request with replaced body and Connection: close
-    Origin-->>App: Response through the relay
+    Vault->>Origin: Open socket, TLS offering h2 and http/1.1, verify chain and host
+    Vault-->>App: Leaf cert from local CA, ALPN h2
+    App->>Vault: HTTP/2 streams
+    Vault->>Origin: Each request with replaced body, over HTTP/2 or HTTP/1.1
+    Origin-->>App: Responses through the relay
     Vault->>Vault: Save IP, match count, TLS session, and a 10-minute request copy
 ```
 
@@ -86,7 +88,7 @@ The Vault opens SQLCipher after password unlock and closes it on lock or when th
 
 Build the helper with `scripts/build-helper.sh`. Start it with `sudo build/mitm-myself-helper --user $(id -u) --client-requirement '<requirement>'`, where the requirement pins the dashboard's signing identity. Stop it with Ctrl-C. If pf rules remain after a crash, run `sudo pfctl -a com.apple/250.MitmMyself -F all`. Run `scripts/test-helper.sh` to test the helper without root. It skips pf and overrides the original destination.
 
-Both helper modes use the same pf anchor and watchdog. IPv6, UDP and other destination ports are outside the tunnel's scope. Run `scripts/probe-utun.sh` (needs sudo) to check the Rust stack under pf `route-to` with a synthetic echo test.
+Both helper modes use the same pf anchor and watchdog. The tunnel carries IPv4 and IPv6 traffic to port 443; other destination ports are outside its scope. Run `scripts/probe-utun.sh` (needs sudo) to check the Rust stack under pf `route-to` with a synthetic echo test.
 
 ### Live tunnel blocking test
 

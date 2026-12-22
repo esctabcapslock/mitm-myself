@@ -98,10 +98,13 @@ fn append_body(body: &mut Vec<u8>, mut chunk: impl Buf) -> io::Result<()> {
     Ok(())
 }
 
-/// Configures downstream QUIC using a host identity issued by the local inspection CA.
-pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
+/// TLS for the app side, using a host identity issued by the local inspection CA.
+pub(crate) fn tls_server_config(
+    identity: &Identity,
+    alpn: &[&[u8]],
+) -> Result<rustls::ServerConfig> {
     let invalid_identity =
-        |_| io::Error::new(io::ErrorKind::InvalidData, "Invalid QUIC server identity");
+        |_| io::Error::new(io::ErrorKind::InvalidData, "Invalid TLS server identity");
     let certificate = identity.certificate_der().map_err(invalid_identity)?;
     let mut key = identity.key_der().map_err(invalid_identity)?;
     let mut tls = rustls::ServerConfig::builder()
@@ -110,7 +113,25 @@ pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
             vec![CertificateDer::from(certificate)],
             PrivateKeyDer::try_from(std::mem::take(&mut key.0))?,
         )?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Ok(tls)
+}
+
+/// Origin trust roots from a PEM bundle.
+pub(crate) fn load_roots(ca_bundle: &std::path::Path) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(ca_bundle)? {
+        roots.add(certificate?)?;
+    }
+    if roots.is_empty() {
+        return Err(io::Error::other("No origin trust roots").into());
+    }
+    Ok(roots)
+}
+
+/// Configures downstream QUIC using a host identity issued by the local inspection CA.
+pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig> {
+    let tls = tls_server_config(identity, &[ALPN])?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     let mut transport = quinn::TransportConfig::default();
     transport.mtu_discovery_config(None);
@@ -128,13 +149,7 @@ pub fn relay_socket(
     ca_bundle: &std::path::Path,
     inspect: impl FnMut(&Request<Bytes>, &Response<Bytes>),
 ) -> Result<()> {
-    let mut roots = RootCertStore::empty();
-    for certificate in CertificateDer::pem_file_iter(ca_bundle)? {
-        roots.add(certificate?)?;
-    }
-    if roots.is_empty() {
-        return Err(io::Error::other("No HTTP/3 origin trust roots").into());
-    }
+    let roots = load_roots(ca_bundle)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
