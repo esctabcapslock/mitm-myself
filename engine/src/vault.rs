@@ -157,7 +157,7 @@ impl Vault {
     }
 
     /// Records one connection. `detail` names the protocol and TLS session; `body` is the
-    /// redacted request kept for ten minutes.
+    /// request kept for ten minutes.
     fn record_flow(
         &self,
         fields: [&str; 5],
@@ -519,7 +519,7 @@ pub struct HttpsExchange {
     usage: (u64, u64),
     /// Protocol and TLS session, shown in the connection list.
     detail: Option<String>,
-    /// Redacted request kept for ten minutes so it can be viewed.
+    /// Request kept for ten minutes so it can be viewed.
     body: Option<String>,
     /// Why a relay stopped early, and the origin address once known.
     failure: Option<String>,
@@ -561,7 +561,7 @@ impl HttpsExchange {
                     ));
                 }
                 let hits = inspection.hits(request);
-                let preview = crate::preview::redacted_preview(request);
+                let preview = crate::preview::request_preview(request);
                 if let Some((callback, context)) = seen {
                     let text = |value: &str| CString::new(value.replace('\0', "\u{FFFD}")).ok();
                     if let (Some(address), Some(body)) = (text(&ip), text(&preview)) {
@@ -1094,18 +1094,17 @@ mod tests {
     }
 
     #[test]
-    fn viewable_requests_are_redacted_and_blocking_and_details_work() {
+    fn viewable_requests_and_blocking_and_details_work() {
         let handle = unsafe { vault_open(c":memory:".as_ptr(), [7_u8; 32].as_ptr()) };
         assert!(!handle.is_null());
         let mut vault = unsafe { Box::from_raw(handle) };
 
-        let preview = crate::preview::redacted_preview(
+        let preview = crate::preview::request_preview(
             b"POST /a HTTP/1.1\r\nHost: example.org\r\nAuthorization: Bearer synthetic\r\nCookie: a=1\r\n\r\nname=ann",
         );
         assert!(preview.contains("Host: example.org"));
-        assert!(preview.contains("Authorization: [redacted]"));
-        assert!(preview.contains("Cookie: [redacted]"));
-        assert!(!preview.contains("synthetic") && preview.ends_with("name=ann"));
+        assert!(preview.contains("Authorization: Bearer synthetic"));
+        assert!(preview.ends_with("name=ann"));
 
         vault
             .record_flow(
