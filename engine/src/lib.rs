@@ -131,6 +131,11 @@ impl Engine {
         }
     }
 
+    /// Whether any rule could change or flag a request.
+    pub fn has_rules(&self) -> bool {
+        !self.patterns.is_empty() || !self.replacements.is_empty()
+    }
+
     pub fn set_rules(&mut self, source: &str) -> bool {
         if source.len() > 8192 {
             return false;
@@ -278,6 +283,7 @@ pub mod https;
 
 pub mod netstack;
 pub mod preview;
+mod request;
 pub mod tls;
 mod vault;
 

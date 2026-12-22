@@ -542,7 +542,14 @@ impl HttpsExchange {
             self.port,
             &identity,
             ca_bundle,
-            |request| {
+            |request, partial| {
+                // Rules cannot be applied to what was not read, so the request is refused
+                // rather than sent unchecked.
+                if partial && inspection.has_rules() {
+                    return Err(std::io::Error::other(
+                        "Request too large or encoded to check against your rules",
+                    ));
+                }
                 let hits = inspection.hits(request);
                 let preview = crate::preview::redacted_preview(request);
                 if let Some((callback, context)) = seen {
