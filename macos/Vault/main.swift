@@ -88,7 +88,8 @@ private final class Store: @unchecked Sendable {
     /// Adds a connection row when its request is captured and remembers the row, so the end of the exchange finishes the same row.
     private final class EarlyRow: @unchecked Sendable {
         var id: Int64 = -1
-        var record: (String, Int64, String) -> Void = { _, _, _ in }
+        /// Origin IP, host, hits, and request preview.
+        var record: (String, String, Int64, String) -> Void = { _, _, _, _ in }
     }
 
     private struct Exchange: @unchecked Sendable {
@@ -138,11 +139,11 @@ private final class Store: @unchecked Sendable {
                 return reply(false)
             }
             let early = EarlyRow()
-            early.record = { ip, hits, body in
+            early.record = { ip, seenHost, hits, body in
                 self.queue.sync { () in
                     guard generation == self.generation, historyGeneration == self.historyGeneration,
                           let handle = self.handle else { return }
-                    early.id = vault_record_early(handle, app, host, ip, hits, body, process)
+                    early.id = vault_record_early(handle, app, seenHost, ip, hits, body, process)
                 }
             }
             let relay = UUID()
@@ -166,10 +167,10 @@ private final class Store: @unchecked Sendable {
                     defer { close(origin) }
                     let context = Unmanaged.passRetained(early)
                     defer { context.release() }
-                    let seen: VaultRequestSeen = { context, address, hits, body in
-                        guard let context, let address, let body else { return }
+                    let seen: VaultRequestSeen = { context, address, seenHost, hits, body in
+                        guard let context, let address, let seenHost, let body else { return }
                         Unmanaged<EarlyRow>.fromOpaque(context).takeUnretainedValue()
-                            .record(String(cString: address), hits, String(cString: body))
+                            .record(String(cString: address), String(cString: seenHost), hits, String(cString: body))
                     }
                     return roots.withCString {
                         vault_relay_https(exchange.pointer, client.fileDescriptor, origin, $0, seen, context.toOpaque())

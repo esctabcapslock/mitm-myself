@@ -120,7 +120,23 @@ Scope future resolver settings to vault-created origin connections. Offer System
 
 Allow a minimum TLS version to be set for vault-created origin sessions, including a TLS 1.3 requirement. Enforce it during the handshake and keep normal certificate verification. Pass-through traffic uses the original client handshake.
 
-Offer Disabled, When available, and Required for origin ECH. Required fails when the origin has no usable ECH configuration or the handshake does not confirm ECH. Show the effective resolver and ECH result for inspected connections. Pass through inbound ClientHellos with an ECH extension, including GREASE, because the helper cannot determine the real destination from the outer name.
+Offer Disabled, When available, and Required for origin ECH. Required fails when the origin has no usable ECH configuration or the handshake does not confirm ECH. Show the effective resolver and ECH result for inspected connections.
+
+### Inbound ECH
+
+Inbound ClientHellos with an ECH extension are inspected, not passed through. The helper routes them by their outer name, and the vault answers them with OpenSSL's ECH support and its own ECH key. The key is created on first use, stored with the inspection CA, and retired when the CA is removed or rotated. Its public name is `ech.mitm-myself.invalid`.
+
+```mermaid
+flowchart TD
+    A[ClientHello with ECH] --> B{Decrypts with the proxy key?}
+    B -- yes --> C[Issue a certificate for the inner name and inspect]
+    B -- no --> D[Issue a certificate for the outer name and send retry configs]
+    D --> E{App continues?}
+    E -- yes, GREASE --> F[Inspect under the outer name]
+    E -- no, ech_required --> G[Record the retry; the app reconnects with the proxy key]
+```
+
+Names revealed only by decryption are checked against the blocklist in the vault. ECH ClientHellos use the HTTP/1.1 path, because the HTTP/2 server stack has no ECH support. The vault's connection to the origin does not use ECH yet. The connection details show each outcome.
 
 ### Dashboard and Vault smoke test
 

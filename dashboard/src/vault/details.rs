@@ -18,6 +18,7 @@ impl Vault {
         has_body: bool,
         process: &str,
         closed_early: bool,
+        detail: &str,
     ) {
         let colors = theme::palette(ui);
         components::card(ui, |ui| {
@@ -60,6 +61,12 @@ impl Vault {
                         }
                         .to_owned(),
                     ));
+                }
+            }
+            if let Some((explanation, outer)) = self.ech_outcome(detail) {
+                rows.push((self.text("ECH"), explanation.to_owned()));
+                if let Some(outer) = outer {
+                    rows.push((self.text("ECH outer name"), outer.to_owned()));
                 }
             }
             if failed {
@@ -271,6 +278,7 @@ impl Vault {
                             has_body == "1" && !expired,
                             process,
                             detail == history::CLOSED_BEFORE_DATA,
+                            detail,
                         );
                     });
                 (close, resize)
@@ -289,5 +297,46 @@ impl Vault {
             self.flow_body = Some((id, None));
             self.send(Operation::FlowBody, id.to_string().as_bytes());
         }
+    }
+}
+
+/// Markers the vault writes for ECH outcomes; see `ECH_*` in the engine's vault module.
+const ECH_ACCEPTED: &str = "ECH accepted, outer name ";
+const ECH_GREASE: &str = "GREASE ECH";
+const ECH_RETRY_SENT: &str = "ECH retry sent";
+const ECH_BLOCKED: &str = "Blocked after ECH";
+
+impl Vault {
+    /// What happened to the app's ECH, and the outer name it showed, from a stored detail.
+    fn ech_outcome<'a>(&self, detail: &'a str) -> Option<(&'static str, Option<&'a str>)> {
+        if detail.starts_with(ECH_RETRY_SENT) {
+            return Some((
+                self.text("The app used an ECH key the proxy cannot read. It was sent the proxy's key and should reconnect; the next connection shows the result."),
+                detail
+                    .split_once("outer name ")
+                    .and_then(|(_, rest)| rest.split(')').next()),
+            ));
+        }
+        if detail.starts_with(ECH_BLOCKED) {
+            return Some((
+                self.text("Decrypted with the proxy's key, then blocked by your blocklist."),
+                None,
+            ));
+        }
+        detail.split(" · ").find_map(|part| {
+            if let Some(outer) = part.strip_prefix(ECH_ACCEPTED) {
+                Some((
+                    self.text("Decrypted with the proxy's key and inspected. The connection to the server does not use ECH yet."),
+                    Some(outer),
+                ))
+            } else if part == ECH_GREASE {
+                Some((
+                    self.text("Placeholder ECH (GREASE) only; inspected under the server name the app sent."),
+                    None,
+                ))
+            } else {
+                None
+            }
+        })
     }
 }

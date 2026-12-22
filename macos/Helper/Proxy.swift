@@ -145,10 +145,11 @@ final class Proxy: @unchecked Sendable {
     private func route(_ client: Int32, destination: sockaddr_storage, owner found: ClientSocket?, app: String) {
         let process = flowProcess(found, identifier: app)
         let serverName = peekServerName(client)
-        let host: String = if case let .found(name) = serverName {
-            name
-        } else {
-            ""
+        // Under ECH the outer name is the server's public name, or the real one for GREASE;
+        // the vault decrypts or answers it and records the name it finds.
+        let host: String = switch serverName {
+        case let .found(name), let .encrypted(name?): name
+        default: ""
         }
         let ip = numericHost(destination)
 
@@ -175,7 +176,7 @@ final class Proxy: @unchecked Sendable {
             return
         }
         _ = control.publish(FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed", process: process,
-                                      tls: !host.isEmpty || serverName == .encrypted || serverName == .withoutName,
+                                      tls: !host.isEmpty || serverName == .encrypted(nil) || serverName == .withoutName,
                                       flow: flow))
         passThrough(client, to: destination, report: FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed", flow: flow))
     }

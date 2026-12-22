@@ -56,6 +56,20 @@ pub fn normalize_blocklist(source: &str) -> Option<String> {
     (names.len() <= 1024).then(|| names.into_iter().collect::<Vec<_>>().join("\n"))
 }
 
+/// Whether `host` or a parent domain is listed in a normalized blocklist, as the helper
+/// matches it.
+pub(crate) fn blocklist_matches(list: &str, host: &str) -> bool {
+    let host = host.trim_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || list.is_empty() {
+        return false;
+    }
+    (0..=labels.len() - 2).any(|start| {
+        let suffix = labels[start..].join(".");
+        list.lines().any(|line| line == suffix)
+    })
+}
+
 /// Normalizes the apps whose HTTPS traffic may be inspected: one signing identifier per line,
 /// at most 64 entries. Returns `None` if any line is not a plain identifier.
 pub fn normalize_apps(source: &str) -> Option<String> {

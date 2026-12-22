@@ -119,16 +119,14 @@ print("Created requests-ca.pem")'"#,
             let label = self.text("TCP · Closed before sending data").to_owned();
             return (label.clone(), label);
         }
-        if !detail.is_empty() && state != "inspectionFailed" {
-            let short = detail
-                .split(" · ")
-                .filter(|part| {
-                    part.starts_with("HTTP") || part.starts_with("TLS") || *part == "QUIC"
-                })
-                .take(2)
-                .map(pretty)
-                .collect::<Vec<_>>()
-                .join(" · ");
+        let short = detail
+            .split(" · ")
+            .filter(|part| part.starts_with("HTTP") || part.starts_with("TLS") || *part == "QUIC")
+            .take(2)
+            .map(pretty)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !short.is_empty() && state != "inspectionFailed" {
             return (format!("{short}/{transport}"), detail.to_owned());
         }
         let label = match state {

@@ -16,7 +16,8 @@ char *vault_command(Vault *, const char *, const uint8_t *, size_t);
 void vault_release(char *);
 typedef struct HttpsExchange HttpsExchange;
 HttpsExchange *vault_prepare_https(Vault *, const char *app, const char *host, uint16_t port, const char *process);
-typedef void (*VaultRequestSeen)(void *context, const char *ip, int64_t hits, const char *body);
+/* host is the name the app connected to; under ECH, the decrypted inner name. */
+typedef void (*VaultRequestSeen)(void *context, const char *ip, const char *host, int64_t hits, const char *body);
 bool vault_relay_https(HttpsExchange *, int client, int origin, const char *ca_bundle, VaultRequestSeen seen, void *context);
 int64_t vault_record_early(Vault *, const char *app, const char *host, const char *ip, int64_t hits, const char *body, const char *process);
 bool vault_relay_http3(HttpsExchange *, int client, int cancellation, uint16_t bridge_port, const char *ip, const char *ca_bundle);

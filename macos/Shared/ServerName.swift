@@ -5,8 +5,8 @@ enum ServerName: Equatable {
     /// No recognizable TLS ClientHello.
     case absent
     case withoutName
-    /// The ClientHello contains an ECH extension, which may be GREASE.
-    case encrypted
+    /// The ClientHello contains an ECH extension, which may be GREASE, with its outer name.
+    case encrypted(String?)
     /// More bytes are needed to decide.
     case incomplete
     /// The client closed the connection before sending anything.
@@ -59,6 +59,7 @@ func parseServerName(_ data: Data) -> ServerName {
 
     var cursor = 0
     var serverName: String?
+    var hasECH = false
     while extensions.count - cursor >= 4 {
         let type = Int(extensions[cursor]) << 8 | Int(extensions[cursor + 1])
         let length = Int(extensions[cursor + 2]) << 8 | Int(extensions[cursor + 3])
@@ -66,7 +67,8 @@ func parseServerName(_ data: Data) -> ServerName {
         guard extensions.count - cursor >= length else { return .absent }
         defer { cursor += length }
         if type == 0xFE0D {
-            return .encrypted
+            hasECH = true
+            continue
         }
         guard type == 0 else { continue }
         let list = Array(extensions[cursor ..< cursor + length])
@@ -76,6 +78,9 @@ func parseServerName(_ data: Data) -> ServerName {
               let name = String(bytes: list[5 ..< 5 + nameLength], encoding: .ascii)
         else { return .absent }
         serverName = name
+    }
+    if hasECH {
+        return .encrypted(serverName)
     }
     return serverName.map(ServerName.found) ?? .withoutName
 }

@@ -43,24 +43,32 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 const IDLE_CHECK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
 
-/// True if the app's ClientHello offers h2. The hello is peeked, so either TLS stack can
-/// still take the handshake.
-pub(crate) fn offers_h2(client: &TcpStream) -> io::Result<bool> {
+/// What the app's ClientHello asks for, read without consuming it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Hello {
+    /// ALPN lists h2.
+    pub h2: bool,
+    /// An ECH extension is present, real or GREASE.
+    pub ech: bool,
+}
+
+/// Peeks at the first TLS record for the app's ALPN list and ECH extension.
+pub(crate) fn peek_hello(client: &TcpStream) -> io::Result<Hello> {
     const RECORD: usize = 5 + 16_384;
     let mut buffer = vec![0; RECORD];
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
         let read = client.peek(&mut buffer)?;
         if read == 0 || buffer[0] != 22 {
-            return Ok(false);
+            return Ok(Hello::default());
         }
         if read >= 5 {
             let length = usize::from(u16::from_be_bytes([buffer[3], buffer[4]]));
             if 5 + length > RECORD {
-                return Ok(false);
+                return Ok(Hello::default());
             }
             if read >= 5 + length {
-                return Ok(hello_offers(&buffer[5..5 + length], H2));
+                return Ok(hello_features(&buffer[5..5 + length]).unwrap_or_default());
             }
         }
         if Instant::now() >= deadline {
@@ -71,12 +79,10 @@ pub(crate) fn offers_h2(client: &TcpStream) -> io::Result<bool> {
     }
 }
 
-/// Whether a ClientHello in one handshake record lists `protocol` in ALPN.
-fn hello_offers(record: &[u8], protocol: &[u8]) -> bool {
-    alpn_lists(record, protocol).unwrap_or(false)
-}
-
-fn alpn_lists(mut record: &[u8], protocol: &[u8]) -> Option<bool> {
+/// Parses a ClientHello in one handshake record.
+fn hello_features(mut record: &[u8]) -> Option<Hello> {
+    const ALPN: [u8; 2] = [0, 16];
+    const ECH: [u8; 2] = [0xfe, 0x0d];
     if take(&mut record, 1)? != [1] {
         return None;
     }
@@ -86,20 +92,20 @@ fn alpn_lists(mut record: &[u8], protocol: &[u8]) -> Option<bool> {
     length_prefixed(&mut hello, 2)?;
     length_prefixed(&mut hello, 1)?;
     let mut extensions = length_prefixed(&mut hello, 2)?;
+    let mut found = Hello::default();
     while !extensions.is_empty() {
         let kind = take(&mut extensions, 2)?;
         let mut payload = length_prefixed(&mut extensions, 2)?;
-        if kind == [0, 16] {
+        if kind == ECH {
+            found.ech = true;
+        } else if kind == ALPN {
             let mut protocols = length_prefixed(&mut payload, 2)?;
             while !protocols.is_empty() {
-                if length_prefixed(&mut protocols, 1)? == protocol {
-                    return Some(true);
-                }
+                found.h2 |= length_prefixed(&mut protocols, 1)? == H2;
             }
-            return Some(false);
         }
     }
-    Some(false)
+    Some(found)
 }
 
 /// One stream's request, waiting for the inspector.
@@ -248,6 +254,8 @@ pub(crate) fn relay(
             partial: totals.partial.get(),
             protocol: "HTTP/2",
             refused,
+            host: host.to_owned(),
+            ech: crate::tls::Ech::NotOffered,
         })
     })
 }
@@ -915,12 +923,21 @@ mod tests {
             let (client, _) = proxy_listener.accept().unwrap();
             let origin = TcpStream::connect(origin_address).unwrap();
             let mut inspected = Vec::new();
+            let mut issue = |_: &str| {
+                Ok(Identity {
+                    certificate: leaf.certificate.clone(),
+                    key: leaf.key.clone(),
+                })
+            };
             let result = crate::https::relay(
                 client,
                 origin,
                 "example.org",
                 443,
-                &leaf,
+                crate::https::Server {
+                    ech: None,
+                    issue: &mut issue,
+                },
                 Some(&bundle),
                 |request, _| {
                     inspected.push(request.to_vec());
@@ -1006,10 +1023,31 @@ mod tests {
         let mut record = vec![1, 0];
         record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
         record.extend_from_slice(&hello);
-        assert!(hello_offers(&record, H2));
-        assert!(hello_offers(&record, HTTP_1_1));
-        assert!(!hello_offers(&record, b"h3"));
-        assert!(!hello_offers(&record[..record.len() - 3], H2));
+        assert_eq!(
+            hello_features(&record),
+            Some(Hello {
+                h2: true,
+                ech: false
+            })
+        );
+        assert_eq!(hello_features(&record[..record.len() - 3]), None);
+        // The same hello with an ECH extension appended.
+        extensions.extend_from_slice(&[0xfe, 0x0d, 0, 1, 0]);
+        let mut hello = vec![3, 3];
+        hello.extend_from_slice(&[0; 32]);
+        hello.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+        hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&extensions);
+        let mut record = vec![1, 0];
+        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hello);
+        assert_eq!(
+            hello_features(&record),
+            Some(Hello {
+                h2: true,
+                ech: true
+            })
+        );
     }
 
     #[test]

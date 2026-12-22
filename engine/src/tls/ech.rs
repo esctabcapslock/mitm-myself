@@ -1,220 +1,57 @@
 //! Checks that OpenSSL accepts ECH under the proxy's own key, recovers the inner name, and
 //! hands a client holding a stale key fresh retry configs instead of failing open.
 use super::{
-    configure_origin_name, configure_origin_trust, install_identity, origin_name, Handle, Owned,
-    TlsStream, HTTP_1_1,
+    configure_origin_name, configure_origin_trust, origin_name, taken, Ech, EchKeys, Handle, Owned,
+    TlsStream, ECH_RETRY_SENT, HTTP_1_1,
 };
 use crate::certificate::{generate_root, issue_server, Identity};
 use std::{
-    ffi::{c_char, c_int, c_long, CStr, CString},
+    ffi::{c_int, CStr, CString},
+    io,
     net::{SocketAddr, TcpListener, TcpStream},
     os::fd::AsRawFd,
     ptr, thread,
 };
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct HpkeSuite {
-    kem: u16,
-    kdf: u16,
-    aead: u16,
-}
-
-/// X25519, HKDF-SHA256, AES-128-GCM: OpenSSL's default suite.
-const SUITE: HpkeSuite = HpkeSuite {
-    kem: 0x20,
-    kdf: 1,
-    aead: 1,
-};
-const ECH_VERSION: u16 = 0xfe0d;
-const FOR_RETRY: c_int = 1;
 const SUCCESS: c_int = 1;
 /// GREASE sent, and the server answered with retry configs it could not have used.
 const GREASE_ANSWERED: c_int = 3;
-/// Server side: an ECH extension it could not decrypt, treated as GREASE.
-const GREASE: c_int = 2;
 const FAILED_WITH_RETRY: c_int = -105;
 const OPTION_GREASE: u64 = 1 << 37;
-const PUBLIC_NAME: &CStr = c"public.example";
-
-type NameCallback = extern "C" fn(Handle, *mut c_int, Handle) -> c_int;
+const PUBLIC_NAME: &str = "public.example";
 
 #[link(name = "ssl")]
 extern "C" {
     fn TLS_client_method() -> Handle;
-    fn TLS_server_method() -> Handle;
-    fn OSSL_ECHSTORE_new(library: Handle, properties: *const c_char) -> Handle;
+    fn OSSL_ECHSTORE_new(library: Handle, properties: *const std::ffi::c_char) -> Handle;
     fn OSSL_ECHSTORE_free(store: Handle);
-    fn OSSL_ECHSTORE_new_config(
-        store: Handle,
-        version: u16,
-        max_name_length: u8,
-        public_name: *const c_char,
-        suite: HpkeSuite,
-    ) -> c_int;
-    fn OSSL_ECHSTORE_write_pem(store: Handle, index: c_int, output: Handle) -> c_int;
-    fn OSSL_ECHSTORE_read_pem(store: Handle, input: Handle, for_retry: c_int) -> c_int;
     fn OSSL_ECHSTORE_read_echconfiglist(store: Handle, input: Handle) -> c_int;
-    fn SSL_CTX_set1_echstore(context: Handle, store: Handle) -> c_int;
-    fn SSL_CTX_callback_ctrl(context: Handle, command: c_int, callback: NameCallback) -> c_long;
-    fn SSL_CTX_ctrl(context: Handle, command: c_int, value: c_long, pointer: Handle) -> c_long;
     fn SSL_set1_echstore(tls: Handle, store: Handle) -> c_int;
     fn SSL_set1_ech_config_list(tls: Handle, list: *const u8, length: usize) -> c_int;
     fn SSL_set_options(tls: Handle, options: u64) -> u64;
-    fn SSL_ech_get1_status(tls: Handle, inner: *mut *mut c_char, outer: *mut *mut c_char) -> c_int;
+    fn SSL_ech_get1_status(
+        tls: Handle,
+        inner: *mut *mut std::ffi::c_char,
+        outer: *mut *mut std::ffi::c_char,
+    ) -> c_int;
     fn SSL_ech_get1_retry_config(tls: Handle, list: *mut *mut u8, length: *mut usize) -> c_int;
-    fn SSL_get_servername(tls: Handle, kind: c_int) -> *const c_char;
     fn SSL_new(context: Handle) -> Handle;
     fn SSL_free(tls: Handle);
     fn SSL_set_fd(tls: Handle, fd: c_int) -> c_int;
-    fn SSL_accept(tls: Handle) -> c_int;
     fn SSL_connect(tls: Handle) -> c_int;
 }
 
 #[link(name = "crypto")]
 extern "C" {
-    fn BIO_s_mem() -> Handle;
-    fn BIO_new(method: Handle) -> Handle;
-    fn BIO_new_mem_buf(data: *const u8, length: c_int) -> Handle;
-    fn BIO_free(bio: Handle) -> c_int;
-    fn BIO_ctrl(bio: Handle, command: c_int, value: c_long, pointer: Handle) -> c_long;
-    fn CRYPTO_free(pointer: Handle, file: *const c_char, line: c_int);
+    fn CRYPTO_free(pointer: Handle, file: *const std::ffi::c_char, line: c_int);
 }
 
 unsafe extern "C" fn free_store(store: Handle) {
     unsafe { OSSL_ECHSTORE_free(store) }
 }
 
-unsafe extern "C" fn free_bio(bio: Handle) {
-    unsafe { BIO_free(bio) };
-}
-
-fn reading(data: &[u8]) -> Owned {
-    let bio = unsafe { BIO_new_mem_buf(data.as_ptr(), c_int::try_from(data.len()).unwrap()) };
-    assert!(!bio.is_null());
-    Owned(bio, free_bio)
-}
-
-fn taken(pointer: *mut c_char) -> Option<String> {
-    (!pointer.is_null()).then(|| {
-        let text = unsafe { CStr::from_ptr(pointer) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { CRYPTO_free(pointer.cast(), ptr::null(), 0) };
-        text
-    })
-}
-
-/// A fresh key pair as an ECH PEM file: private key plus a singleton ECHConfigList.
-fn generate() -> Vec<u8> {
-    unsafe {
-        let store = Owned(OSSL_ECHSTORE_new(ptr::null_mut(), ptr::null()), free_store);
-        assert!(!store.0.is_null());
-        assert_eq!(
-            OSSL_ECHSTORE_new_config(store.0, ECH_VERSION, 0, PUBLIC_NAME.as_ptr(), SUITE),
-            1
-        );
-        let output = Owned(BIO_new(BIO_s_mem()), free_bio);
-        assert_eq!(OSSL_ECHSTORE_write_pem(store.0, 0, output.0), 1);
-        let mut data: *const u8 = ptr::null();
-        const GET_MEMORY: c_int = 3;
-        let length = BIO_ctrl(output.0, GET_MEMORY, 0, (&raw mut data).cast());
-        std::slice::from_raw_parts(data, usize::try_from(length).unwrap()).to_vec()
-    }
-}
-
-/// The base64 ECHConfigList a DNS HTTPS record would carry in its `ech` parameter.
-fn config_list(pem: &[u8]) -> String {
-    let text = std::str::from_utf8(pem).unwrap();
-    let start = text
-        .find("-----BEGIN ECHCONFIG-----")
-        .expect("ECHCONFIG block");
-    let body = &text[start..];
-    body.lines()
-        .skip(1)
-        .take_while(|line| !line.starts_with("-----END"))
-        .collect()
-}
-
-fn server_store(pem: &[u8]) -> Owned {
-    unsafe {
-        let store = Owned(OSSL_ECHSTORE_new(ptr::null_mut(), ptr::null()), free_store);
-        assert_eq!(
-            OSSL_ECHSTORE_read_pem(store.0, reading(pem).0, FOR_RETRY),
-            1
-        );
-        store
-    }
-}
-
-struct Root {
-    certificate: Vec<u8>,
-    key: Vec<u8>,
-}
-
-/// Issues the leaf for whatever name the handshake ends up with: the inner name when ECH
-/// decrypts, the outer public name when it does not.
-extern "C" fn issue_for_name(tls: Handle, _alert: *mut c_int, argument: Handle) -> c_int {
-    const OK: c_int = 0;
-    const FATAL: c_int = 2;
-    let root = unsafe { &*argument.cast::<Root>() };
-    let name = unsafe { SSL_get_servername(tls, 0) };
-    if name.is_null() {
-        return FATAL;
-    }
-    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-    match issue_server(&name, &root.certificate, &root.key) {
-        Ok(identity) if install_identity(tls, &identity).is_ok() => OK,
-        _ => FATAL,
-    }
-}
-
-#[derive(Debug)]
-struct Seen {
-    accepted: bool,
-    status: c_int,
-    /// The name the leaf certificate was issued for.
-    name: Option<String>,
-    inner: Option<String>,
-    outer: Option<String>,
-}
-
-fn serve(listener: TcpListener, pem: Vec<u8>, root: Root) -> thread::JoinHandle<Seen> {
-    thread::spawn(move || {
-        let (socket, _) = listener.accept().unwrap();
-        unsafe {
-            let context = TlsStream::context(TLS_server_method()).unwrap();
-            let store = server_store(&pem);
-            assert_eq!(SSL_CTX_set1_echstore(context.0, store.0), 1);
-            const SET_NAME_CALLBACK: c_int = 53;
-            const SET_NAME_ARGUMENT: c_int = 54;
-            let root = Box::new(root);
-            SSL_CTX_callback_ctrl(context.0, SET_NAME_CALLBACK, issue_for_name);
-            SSL_CTX_ctrl(
-                context.0,
-                SET_NAME_ARGUMENT,
-                0,
-                (&raw const *root).cast_mut().cast(),
-            );
-            let tls = Owned(SSL_new(context.0), SSL_free);
-            assert_eq!(SSL_set_fd(tls.0, socket.as_raw_fd()), 1);
-            let accepted = SSL_accept(tls.0) == 1;
-            let (mut inner, mut outer) = (ptr::null_mut(), ptr::null_mut());
-            let status = SSL_ech_get1_status(tls.0, &mut inner, &mut outer);
-            let name = SSL_get_servername(tls.0, 0);
-            let name =
-                (!name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy().into_owned());
-            drop(socket);
-            Seen {
-                accepted,
-                status,
-                name,
-                inner: taken(inner),
-                outer: taken(outer),
-            }
-        }
-    })
-}
+/// The server side: what the proxy saw, or why it refused.
+type Seen = io::Result<(String, Ech)>;
 
 enum Offer<'a> {
     /// A base64 ECHConfigList, as fetched from DNS.
@@ -229,9 +66,21 @@ struct Outcome {
     connected: bool,
     status: c_int,
     retry: Option<Vec<u8>>,
+    /// The reply to `request`, read until the server closes.
+    reply: Vec<u8>,
 }
 
 fn connect(address: SocketAddr, host: &str, bundle: &CStr, offer: &Offer) -> Outcome {
+    exchange(address, host, bundle, offer, None)
+}
+
+fn exchange(
+    address: SocketAddr,
+    host: &str,
+    bundle: &CStr,
+    offer: &Offer,
+    request: Option<&[u8]>,
+) -> Outcome {
     let socket = TcpStream::connect(address).unwrap();
     unsafe {
         let context = TlsStream::context(TLS_client_method()).unwrap();
@@ -242,10 +91,8 @@ fn connect(address: SocketAddr, host: &str, bundle: &CStr, offer: &Offer) -> Out
         let _store = match offer {
             Offer::Dns(list) => {
                 let store = Owned(OSSL_ECHSTORE_new(ptr::null_mut(), ptr::null()), free_store);
-                assert_eq!(
-                    OSSL_ECHSTORE_read_echconfiglist(store.0, reading(list.as_bytes()).0),
-                    1
-                );
+                let input = super::reading_bio(list.as_bytes()).unwrap();
+                assert_eq!(OSSL_ECHSTORE_read_echconfiglist(store.0, input.0), 1);
                 assert_eq!(SSL_set1_echstore(tls.0, store.0), 1);
                 Some(store)
             }
@@ -262,6 +109,20 @@ fn connect(address: SocketAddr, host: &str, bundle: &CStr, offer: &Offer) -> Out
             }
         };
         let connected = SSL_connect(tls.0) == 1;
+        let mut reply = Vec::new();
+        let tls = match request {
+            Some(request) if connected => {
+                use std::io::{Read, Write};
+                let mut stream = TlsStream {
+                    tls,
+                    _socket: socket.try_clone().unwrap(),
+                };
+                stream.write_all(request).unwrap();
+                let _ = stream.read_to_end(&mut reply);
+                stream.tls
+            }
+            _ => tls,
+        };
         let (mut inner, mut outer) = (ptr::null_mut(), ptr::null_mut());
         let status = SSL_ech_get1_status(tls.0, &mut inner, &mut outer);
         taken(inner);
@@ -278,14 +139,9 @@ fn connect(address: SocketAddr, host: &str, bundle: &CStr, offer: &Offer) -> Out
             connected,
             status,
             retry,
+            reply,
         }
     }
-}
-
-struct Fixture {
-    root: Identity,
-    bundle: CString,
-    _file: TempFile,
 }
 
 struct TempFile(std::path::PathBuf);
@@ -294,6 +150,12 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+struct Fixture {
+    root: Identity,
+    bundle: CString,
+    _file: TempFile,
 }
 
 impl Fixture {
@@ -313,61 +175,198 @@ impl Fixture {
         }
     }
 
-    /// One handshake against a server that holds `server_pem`.
-    fn round(&self, server_pem: &[u8], host: &str, offer: &Offer) -> (Seen, Outcome) {
+    /// One handshake against a proxy holding `pem`, refusing names listed in `refuse`.
+    fn round(&self, pem: &str, host: &str, offer: &Offer, refuse: &'static str) -> (Seen, Outcome) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let root = Root {
-            certificate: self.root.certificate_der().unwrap(),
-            key: self.root.key_der().unwrap().0.clone(),
-        };
-        let server = serve(listener, server_pem.to_vec(), root);
+        let (certificate, key) = (
+            self.root.certificate_der().unwrap(),
+            self.root.key_der().unwrap().0.clone(),
+        );
+        let pem = pem.to_owned();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let keys = EchKeys::from_pem(&pem).unwrap();
+            let mut issue = |name: &str| {
+                if name == refuse {
+                    return Err(format!("{name} is blocked"));
+                }
+                issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
+            };
+            TlsStream::accept_named(socket, Some(&keys), &mut issue)
+                .map(|named| (named.name, named.ech))
+        });
         let outcome = connect(address, host, &self.bundle, offer);
         (server.join().unwrap(), outcome)
     }
 }
 
+fn proxy_key() -> String {
+    EchKeys::generate(PUBLIC_NAME).unwrap()
+}
+
 #[test]
 fn ech_under_the_proxy_key_reveals_the_inner_name() {
     let fixture = Fixture::new("accept");
-    let pem = generate();
-    let list = config_list(&pem);
-    let (seen, outcome) = fixture.round(&pem, "inner.example", &Offer::Dns(&list));
+    let pem = proxy_key();
+    let list = EchKeys::config_list(&pem).unwrap();
+    let (seen, outcome) = fixture.round(&pem, "inner.example", &Offer::Dns(&list), "");
     assert!(outcome.connected, "{outcome:?} {seen:?}");
     assert_eq!(outcome.status, SUCCESS);
-    assert!(seen.accepted);
-    assert_eq!(seen.status, SUCCESS);
-    assert_eq!(seen.inner.as_deref(), Some("inner.example"));
-    assert_eq!(seen.outer.as_deref(), Some("public.example"));
-    assert_eq!(seen.name.as_deref(), Some("inner.example"));
+    let (name, ech) = seen.unwrap();
+    assert_eq!(name, "inner.example");
+    assert_eq!(
+        ech,
+        Ech::Accepted {
+            outer: PUBLIC_NAME.to_owned()
+        }
+    );
 }
 
 #[test]
 fn stale_key_gets_retry_configs_and_reconnects_with_ech() {
     let fixture = Fixture::new("retry");
-    let proxy = generate();
-    // The client cached the real site's key, which the proxy cannot decrypt.
-    let cached = config_list(&generate());
-    let (seen, first) = fixture.round(&proxy, "inner.example", &Offer::Dns(&cached));
+    let proxy = proxy_key();
+    // The app cached the real site's key, which the proxy cannot decrypt.
+    let cached = EchKeys::config_list(&proxy_key()).unwrap();
+    let (seen, first) = fixture.round(&proxy, "inner.example", &Offer::Dns(&cached), "");
     assert!(!first.connected, "{first:?} {seen:?}");
     assert_eq!(first.status, FAILED_WITH_RETRY, "{first:?} {seen:?}");
-    // The server cannot tell a stale key from GREASE; only the outer name differs.
-    assert_eq!(seen.status, GREASE, "{seen:?}");
-    assert_eq!(seen.name.as_deref(), Some("public.example"));
+    let reason = seen.unwrap_err().to_string();
+    assert!(reason.starts_with(ECH_RETRY_SENT), "{reason}");
+    assert!(reason.contains(PUBLIC_NAME), "{reason}");
     let retry = first.retry.expect("retry configs");
-    let (seen, second) = fixture.round(&proxy, "inner.example", &Offer::Retry(&retry));
+    let (seen, second) = fixture.round(&proxy, "inner.example", &Offer::Retry(&retry), "");
     assert!(second.connected, "{second:?} {seen:?}");
     assert_eq!(second.status, SUCCESS);
-    assert_eq!(seen.inner.as_deref(), Some("inner.example"));
+    assert_eq!(seen.unwrap().0, "inner.example");
 }
 
 #[test]
 fn grease_is_inspected_under_its_real_name() {
     let fixture = Fixture::new("grease");
-    let (seen, outcome) = fixture.round(&generate(), "inner.example", &Offer::Grease);
+    let (seen, outcome) = fixture.round(&proxy_key(), "inner.example", &Offer::Grease, "");
     assert!(outcome.connected, "{outcome:?} {seen:?}");
     assert_eq!(outcome.status, GREASE_ANSWERED);
-    assert!(seen.accepted);
-    assert_eq!(seen.status, GREASE);
-    assert_eq!(seen.name.as_deref(), Some("inner.example"), "{seen:?}");
+    assert_eq!(seen.unwrap(), ("inner.example".to_owned(), Ech::Grease));
+}
+
+#[test]
+fn a_refused_inner_name_stops_the_handshake() {
+    let fixture = Fixture::new("refuse");
+    let pem = proxy_key();
+    let list = EchKeys::config_list(&pem).unwrap();
+    let (seen, outcome) = fixture.round(
+        &pem,
+        "blocked.example",
+        &Offer::Dns(&list),
+        "blocked.example",
+    );
+    assert!(!outcome.connected);
+    let error = seen.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "blocked.example is blocked");
+}
+
+#[test]
+fn plain_clients_are_named_by_their_server_name() {
+    let fixture = Fixture::new("plain");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (certificate, key) = (
+        fixture.root.certificate_der().unwrap(),
+        fixture.root.key_der().unwrap().0.clone(),
+    );
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut issue =
+            |name: &str| issue_server(name, &certificate, &key).map_err(|_| String::new());
+        TlsStream::accept_named(socket, None, &mut issue).map(|named| (named.name, named.ech))
+    });
+    let socket = TcpStream::connect(address).unwrap();
+    let client = TlsStream::connect(socket, "plain.example", Some(&fixture.bundle));
+    assert!(client.is_ok());
+    assert_eq!(
+        server.join().unwrap().unwrap(),
+        ("plain.example".to_owned(), Ech::NotOffered)
+    );
+}
+
+#[test]
+fn relay_inspects_ech_traffic_under_the_inner_name() {
+    use std::io::{Read, Write};
+    let fixture = Fixture::new("relay");
+    let pem = proxy_key();
+    let list = EchKeys::config_list(&pem).unwrap();
+    let (certificate, key) = (
+        fixture.root.certificate_der().unwrap(),
+        fixture.root.key_der().unwrap().0.clone(),
+    );
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_address = origin_listener.local_addr().unwrap();
+    let origin_leaf = issue_server("inner.example", &certificate, &key).unwrap();
+    let origin = thread::spawn(move || {
+        let (socket, _) = origin_listener.accept().unwrap();
+        let mut tls = TlsStream::accept(socket, &origin_leaf).unwrap();
+        let mut seen = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !seen.ends_with(b"\r\n\r\n") && tls.read(&mut byte).is_ok_and(|n| n > 0) {
+            seen.push(byte[0]);
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        let _ = tls.finish();
+        seen
+    });
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy_listener.local_addr().unwrap();
+    let bundle = fixture.bundle.clone();
+    let proxy = thread::spawn(move || {
+        let (client, _) = proxy_listener.accept().unwrap();
+        let origin = TcpStream::connect(origin_address).unwrap();
+        let keys = EchKeys::from_pem(&pem).unwrap();
+        let mut issue = |name: &str| {
+            issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
+        };
+        let mut inspected = Vec::new();
+        let transfer = crate::https::relay(
+            client,
+            origin,
+            PUBLIC_NAME,
+            443,
+            crate::https::Server {
+                ech: Some(&keys),
+                issue: &mut issue,
+            },
+            Some(&bundle),
+            |request, _| {
+                inspected.extend_from_slice(request);
+                Ok(None)
+            },
+        )
+        .unwrap();
+        (transfer.host, transfer.ech, inspected)
+    });
+    let request = b"GET /a HTTP/1.1\r\nHost: inner.example\r\n\r\n";
+    let outcome = exchange(
+        proxy_address,
+        "inner.example",
+        &fixture.bundle,
+        &Offer::Dns(&list),
+        Some(request),
+    );
+    assert!(outcome.connected, "{outcome:?}");
+    assert_eq!(outcome.status, SUCCESS);
+    assert!(outcome.reply.ends_with(b"ok"), "{outcome:?}");
+    let (host, ech, inspected) = proxy.join().unwrap();
+    assert_eq!(host, "inner.example");
+    assert_eq!(
+        ech,
+        Ech::Accepted {
+            outer: PUBLIC_NAME.to_owned()
+        }
+    );
+    assert_eq!(inspected, request);
+    let forwarded = String::from_utf8(origin.join().unwrap()).unwrap();
+    assert!(forwarded.contains("Host: inner.example"), "{forwarded}");
 }

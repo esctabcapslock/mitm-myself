@@ -1,9 +1,8 @@
 //! One HTTP/1.1 exchange over separate client and origin TLS sessions.
 pub use crate::request::{MAX_BODY, MAX_INSPECTED};
 use crate::{
-    certificate::Identity,
     request::{decode_body, forward_chunks, request, Rest},
-    tls::TlsStream,
+    tls::{Ech, EchKeys, Issuer, TlsStream},
 };
 use std::{
     ffi::CStr,
@@ -18,14 +17,17 @@ use std::{
 /// body), so it can refuse the request instead of letting rules be bypassed.
 /// The forwarded request keeps its other headers and gets a matching Content-Length.
 /// Apps that offer h2 are relayed over HTTP/2, one inspection per stream; others make one
-/// HTTP/1.1 exchange.
+/// HTTP/1.1 exchange. A ClientHello with an ECH extension always takes the HTTP/1.1 path,
+/// whose TLS stack can decrypt ECH and send retry configs.
+/// The app's handshake comes first, so the origin is reached under the name it revealed,
+/// which ECH can hide from `host` (then the outer public name).
 /// Returns the bytes sent to and received from the origin and its TLS session.
 pub fn relay(
     client: TcpStream,
     origin: TcpStream,
     host: &str,
     port: u16,
-    identity: &Identity,
+    server: Server<'_, '_>,
     ca_bundle: Option<&CStr>,
     mut inspect: impl FnMut(&[u8], bool) -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<Transfer> {
@@ -33,17 +35,28 @@ pub fn relay(
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
     }
-    if crate::http2::offers_h2(&client).map_err(stage("app TLS"))? {
-        return crate::http2::relay(client, origin, host, port, identity, ca_bundle, inspect);
+    let hello = crate::http2::peek_hello(&client).map_err(stage("app TLS"))?;
+    if hello.h2 && !hello.ech {
+        let identity = (server.issue)(host)
+            .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
+        return crate::http2::relay(client, origin, host, port, &identity, ca_bundle, inspect);
     }
     // The sockets are shared with the TLS streams, so timeouts can be relaxed later.
     let (client_control, origin_control) = (client.try_clone()?, origin.try_clone()?);
-    let mut upstream = TlsStream::connect(origin, host, ca_bundle).map_err(stage("server TLS"))?;
-    let mut downstream = BufReader::new(
-        TlsStream::accept(client, identity)
-            .map_err(stage("app TLS (certificate not accepted?)"))?,
-    );
-    let captured = request(&mut downstream, host, port).map_err(stage("reading the request"))?;
+    let named = TlsStream::accept_named(client, server.ech, server.issue).map_err(|error| {
+        // A refusal or an ECH retry is the outcome itself, not a failed step.
+        if error.kind() == io::ErrorKind::PermissionDenied
+            || error.to_string().starts_with(crate::tls::ECH_RETRY_SENT)
+        {
+            error
+        } else {
+            stage("app TLS (certificate not accepted?)")(error)
+        }
+    })?;
+    let (name, ech) = (named.name, named.ech);
+    let mut downstream = BufReader::new(named.stream);
+    let mut upstream = TlsStream::connect(origin, &name, ca_bundle).map_err(stage("server TLS"))?;
+    let captured = request(&mut downstream, &name, port).map_err(stage("reading the request"))?;
     // Rules and the preview see a compressed body decoded. If a rule changes it, the new body is
     // sent as plain text without the Content-Encoding header.
     let decoded = match (&captured.encoding, captured.rest == Rest::None) {
@@ -115,7 +128,17 @@ pub fn relay(
         partial,
         protocol: "HTTP/1.1",
         refused: None,
+        host: name,
+        ech,
     })
+}
+
+/// How the proxy presents itself to the app.
+pub struct Server<'a, 'b> {
+    /// The proxy's ECH key, so ECH ClientHellos can be decrypted or answered with retry configs.
+    pub ech: Option<&'a EchKeys>,
+    /// Issues the certificate for the name the app asked for, or refuses it with a reason.
+    pub issue: &'a mut Issuer<'b>,
 }
 
 /// Adds the step that failed to an error, so a failed inspection can say why.
@@ -134,6 +157,9 @@ pub struct Transfer {
     pub protocol: &'static str,
     /// Why the inspector refused a stream, when others on the connection may have gone on.
     pub refused: Option<String>,
+    /// The name the app connected to; under ECH, the decrypted inner name.
+    pub host: String,
+    pub ech: Ech,
 }
 
 #[cfg(test)]
@@ -206,7 +232,7 @@ pub(crate) mod tests {
             origin_listener.local_addr().unwrap(),
             proxy_listener.local_addr().unwrap(),
         );
-        let origin_leaf = Identity {
+        let origin_leaf = crate::certificate::Identity {
             certificate: leaf.certificate.clone(),
             key: leaf.key.clone(),
         };
@@ -245,12 +271,19 @@ pub(crate) mod tests {
         let proxy = thread::spawn(move || {
             let (client, _) = proxy_listener.accept().unwrap();
             let origin = TcpStream::connect(origin_address).unwrap();
+            let (certificate, key) = (cert, key);
+            let mut issue = |name: &str| {
+                issue_server(name, &certificate, &key.0).map_err(|_| "no certificate".to_owned())
+            };
             let _ = relay(
                 client,
                 origin,
                 "example.org",
                 443,
-                &leaf,
+                Server {
+                    ech: None,
+                    issue: &mut issue,
+                },
                 Some(&relay_bundle),
                 |request, _| {
                     sender.send(request.to_vec()).unwrap();

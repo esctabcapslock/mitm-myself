@@ -221,6 +221,24 @@ impl Vault {
         Ok(())
     }
 
+    /// The proxy's ECH key, created on first use and kept with the inspection CA.
+    fn ech_keys(&self) -> Result<crate::tls::EchKeys, ()> {
+        let stored = self
+            .query("SELECT v FROM prefs WHERE k='ech_key'", &[])?
+            .into_iter()
+            .next()
+            .and_then(|mut row| row.pop());
+        let pem = match stored {
+            Some(pem) => pem,
+            None => {
+                let pem = crate::tls::EchKeys::generate(ECH_PUBLIC_NAME).map_err(|_| ())?;
+                self.query("INSERT OR REPLACE INTO prefs VALUES('ech_key', ?)", &[&pem])?;
+                pem
+            }
+        };
+        crate::tls::EchKeys::from_pem(&pem).map_err(|_| ())
+    }
+
     fn prepare_https(&self, app: String, host: String, port: u16) -> Result<HttpsExchange, ()> {
         if app.len() > 512 || port == 0 || !crate::valid_host(&host) {
             return Err(());
@@ -234,9 +252,15 @@ impl Vault {
             key: rows.next().ok_or(())?,
             certificate: encoded.strip_prefix("der:").ok_or(())?.to_owned(),
         };
-        let cert = root.certificate_der().map_err(|_| ())?;
-        let key = root.key_der().map_err(|_| ())?;
-        let identity = crate::certificate::issue_server(&host, &cert, &key.0).map_err(|_| ())?;
+        // Checked now so a broken root fails before any connection is touched.
+        root.certificate_der().map_err(|_| ())?;
+        root.key_der().map_err(|_| ())?;
+        let blocked = self
+            .query("SELECT v FROM prefs WHERE k='blocked_domains'", &[])?
+            .into_iter()
+            .next()
+            .and_then(|mut row| row.pop())
+            .unwrap_or_default();
         let inspection = crate::Engine {
             patterns: self.inspection.patterns.clone(),
             replacements: self.inspection.replacements.clone(),
@@ -247,8 +271,14 @@ impl Vault {
             app,
             host,
             port,
-            ready: Some((identity, inspection)),
+            ready: Some(Ready {
+                root,
+                ech: self.ech_keys().ok(),
+                inspection,
+                blocked,
+            }),
             observed: None,
+            blocked: false,
             transport: "TCP",
             usage: (0, 0),
             detail: None,
@@ -268,7 +298,8 @@ impl Vault {
                 .and_then(|row| row.first()))),
             "removeCertificate" => {
                 self.query(
-                    "DELETE FROM prefs WHERE k IN ('local_certificate', 'local_certificate_key')",
+                    // The ECH key is retired with the CA; a new one is made on next use.
+                    "DELETE FROM prefs WHERE k IN ('local_certificate', 'local_certificate_key', 'ech_key')",
                     &[],
                 )?;
                 Ok(json!(true))
@@ -288,6 +319,7 @@ impl Vault {
                 if name == "rotateCertificate" && updated.len() != 2 {
                     return Err(());
                 }
+                self.query("DELETE FROM prefs WHERE k='ech_key'", &[])?;
                 Ok(json!(certificate))
             }
             "blockedDomains" => Ok(json!(self
@@ -507,13 +539,37 @@ impl Vault {
     }
 }
 
+/// Public name in the proxy's ECH config: the outer name apps show when they use its key.
+pub const ECH_PUBLIC_NAME: &str = "ech.mitm-myself.invalid";
+
+/// What an exchange needs before its relay starts.
+struct Ready {
+    /// The inspection CA, which issues the certificate once the app's name is known.
+    root: crate::certificate::Identity,
+    ech: Option<crate::tls::EchKeys>,
+    inspection: crate::Engine,
+    /// Normalized blocklist, applied to names that only ECH decryption reveals.
+    blocked: String,
+}
+
+impl Ready {
+    fn issue(&self, host: &str) -> Result<crate::certificate::Identity, String> {
+        let unavailable = || format!("Could not issue a certificate for {host}");
+        let certificate = self.root.certificate_der().map_err(|_| unavailable())?;
+        let key = self.root.key_der().map_err(|_| unavailable())?;
+        crate::certificate::issue_server(host, &certificate, &key.0).map_err(|_| unavailable())
+    }
+}
+
 pub struct HttpsExchange {
     process: String,
     app: String,
     host: String,
     port: u16,
-    ready: Option<(crate::certificate::Identity, crate::Engine)>,
+    ready: Option<Ready>,
     observed: Option<(String, Option<u32>)>,
+    /// The name ECH revealed is on the blocklist.
+    blocked: bool,
     transport: &'static str,
     /// Bytes sent to and received from the origin (TCP only; the helper counts HTTP/3).
     usage: (u64, u64),
@@ -525,6 +581,14 @@ pub struct HttpsExchange {
     failure: Option<String>,
     origin_ip: Option<String>,
 }
+
+/// Detail markers for ECH outcomes; the dashboard looks for these to explain them.
+pub const ECH_ACCEPTED: &str = "ECH accepted, outer name";
+pub const ECH_GREASE: &str = "GREASE ECH";
+/// The vault's own origin session does not use ECH yet.
+pub const ECH_PLAIN_ORIGIN: &str = "server leg without ECH";
+/// Failure reason prefix for a name that only ECH decryption revealed and that is blocked.
+pub const ECH_BLOCKED: &str = "Blocked after ECH";
 
 /// Applies replacement rules to the body of one captured request.
 fn replace_body(inspection: &crate::Engine, request: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
@@ -538,7 +602,9 @@ fn replace_body(inspection: &crate::Engine, request: &[u8]) -> std::io::Result<O
 }
 
 /// Called once the request is captured, so the connection shows up before its response ends.
-type RequestSeen = unsafe extern "C" fn(*mut c_void, *const c_char, i64, *const c_char);
+/// Arguments: context, origin IP, host (the inner name under ECH), hits, request preview.
+type RequestSeen =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, i64, *const c_char);
 
 impl HttpsExchange {
     fn relay(
@@ -548,9 +614,10 @@ impl HttpsExchange {
         ca_bundle: Option<&CStr>,
         seen: Option<(RequestSeen, *mut c_void)>,
     ) -> bool {
-        let Some((identity, inspection)) = self.ready.take() else {
+        let Some(ready) = self.ready.take() else {
             return false;
         };
+        let inspection = &ready.inspection;
         let Ok(peer) = origin.peer_addr() else {
             return false;
         };
@@ -559,12 +626,29 @@ impl HttpsExchange {
         // An HTTP/2 connection carries several requests: one row, with hits added up and the
         // first request kept for viewing.
         let mut total_hits: Option<u32> = None;
+        // The name the certificate was issued for, which ECH may have hidden from the helper.
+        let named = std::cell::RefCell::new(self.host.clone());
+        let blocked = std::cell::Cell::new(false);
+        let mut issue = |name: &str| {
+            if crate::blocklist_matches(&ready.blocked, name) {
+                blocked.set(true);
+                *named.borrow_mut() = name.to_owned();
+                return Err(format!("{name} is on your blocklist"));
+            }
+            let identity = ready.issue(name)?;
+            *named.borrow_mut() = name.to_owned();
+            Ok(identity)
+        };
+        let host = self.host.clone();
         let result = crate::https::relay(
             client,
             origin,
-            &self.host,
+            &host,
             self.port,
-            &identity,
+            crate::https::Server {
+                ech: ready.ech.as_ref(),
+                issue: &mut issue,
+            },
             ca_bundle,
             |request, partial| {
                 // Rules cannot be applied to what was not read, so the request is refused
@@ -580,17 +664,20 @@ impl HttpsExchange {
                     (total, hits) => total.or(hits),
                 };
                 if self.body.is_some() {
-                    return replace_body(&inspection, request);
+                    return replace_body(inspection, request);
                 }
                 let preview = crate::preview::request_preview(request);
                 if let Some((callback, context)) = seen {
                     let text = |value: &str| CString::new(value.replace('\0', "\u{FFFD}")).ok();
-                    if let (Some(address), Some(body)) = (text(&ip), text(&preview)) {
+                    if let (Some(address), Some(name), Some(body)) =
+                        (text(&ip), text(&named.borrow()), text(&preview))
+                    {
                         // SAFETY: the caller supplied a callback valid for this call.
                         unsafe {
                             callback(
                                 context,
                                 address.as_ptr(),
+                                name.as_ptr(),
                                 hits.map_or(-1, i64::from),
                                 body.as_ptr(),
                             );
@@ -598,11 +685,17 @@ impl HttpsExchange {
                     }
                 }
                 self.body = Some(preview);
-                replace_body(&inspection, request)
+                replace_body(inspection, request)
             },
         );
         if self.body.is_some() {
             self.observed = Some((ip, total_hits));
+        }
+        self.host = named.into_inner();
+        if blocked.get() {
+            self.blocked = true;
+            self.failure = Some(format!("{ECH_BLOCKED}: {} is on your blocklist", self.host));
+            return false;
         }
         match result {
             Ok(transfer) => {
@@ -620,6 +713,13 @@ impl HttpsExchange {
                 }
                 if transfer.refused.is_some() {
                     detail.push_str(" · some requests refused");
+                }
+                match transfer.ech {
+                    crate::tls::Ech::Accepted { outer } => {
+                        detail.push_str(&format!(" · {ECH_ACCEPTED} {outer} · {ECH_PLAIN_ORIGIN}"));
+                    }
+                    crate::tls::Ech::Grease => detail.push_str(&format!(" · {ECH_GREASE}")),
+                    crate::tls::Ech::NotOffered => {}
                 }
                 self.detail = Some(detail);
                 true
@@ -644,9 +744,13 @@ impl HttpsExchange {
         ip: IpAddr,
         ca_bundle: &Path,
     ) -> bool {
-        let Some((identity, inspection)) = self.ready.take() else {
+        let Some(ready) = self.ready.take() else {
             return false;
         };
+        let Ok(identity) = ready.issue(&self.host) else {
+            return false;
+        };
+        let inspection = ready.inspection;
         self.transport = "UDP";
         let mut observed = false;
         let mut hits = 0u32;
@@ -719,6 +823,22 @@ impl HttpsExchange {
                 vault.record_usage(&self.app, self.usage.0, self.usage.1)?;
                 self.usage = (0, 0);
             }
+            return Ok(());
+        }
+        if self.blocked {
+            let (Some(reason), Some(ip)) = (&self.failure, &self.origin_ip) else {
+                return Err(());
+            };
+            vault.expire()?;
+            vault.record_flow(
+                [&self.app, &self.host, ip, self.transport, "0"],
+                None,
+                "blocked",
+                Some(reason),
+                None,
+                &self.process,
+            )?;
+            self.failure = None;
             return Ok(());
         }
         if self.observed.is_none() {
@@ -1031,7 +1151,7 @@ mod tests {
         let mut exchange = prepare(&vault).unwrap();
         assert!(exchange.save(&mut vault, -1).is_err());
 
-        let (_, inspection) = exchange.ready.take().unwrap();
+        let inspection = exchange.ready.take().unwrap().inspection;
         exchange.observed = Some(("192.0.2.1".into(), inspection.hits(b"synthetic-token=42")));
         exchange.usage = (100, 900);
         exchange.save(&mut vault, -1).unwrap();
@@ -1095,6 +1215,16 @@ mod tests {
             .query("SELECT state,hits,body FROM flows", &[])
             .unwrap();
         assert_eq!(rows, vec![vec!["inspected", "1", ""]]);
+    }
+
+    #[test]
+    fn blocklist_matches_names_and_their_subdomains() {
+        let list = crate::normalize_blocklist("tracker.example\n192.0.2.9").unwrap();
+        assert!(crate::blocklist_matches(&list, "tracker.example"));
+        assert!(crate::blocklist_matches(&list, "a.b.TRACKER.example."));
+        assert!(!crate::blocklist_matches(&list, "nottracker.example"));
+        assert!(!crate::blocklist_matches(&list, "example"));
+        assert!(!crate::blocklist_matches("", "tracker.example"));
     }
 
     #[test]
@@ -1262,6 +1392,7 @@ mod tests {
             port: 443,
             ready: None,
             observed: None,
+            blocked: false,
             transport: "TCP",
             usage: (5, 9),
             detail: Some("HTTP/1.1 · TLSv1.3 · TLS_AES_128_GCM_SHA256".into()),
@@ -1347,7 +1478,7 @@ mod tests {
         let exchange = vault
             .prepare_https("org.example.App".into(), "example.org".into(), 443)
             .unwrap();
-        let (_, engine) = exchange.ready.unwrap();
+        let engine = exchange.ready.unwrap().inspection;
         assert_eq!(
             engine.replace(b"a token=42 b").unwrap().unwrap(),
             b"a token=REDACTED b"
