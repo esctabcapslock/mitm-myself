@@ -36,7 +36,8 @@ impl<'a> Datagram<'a> {
             }
             6 => {
                 let packet = Ipv6Packet::new_checked(bytes).ok()?;
-                let payload = ipv6_payload(packet.next_header(), packet.payload())?;
+                let payload =
+                    ipv6_payload(packet.next_header(), packet.payload(), IpProtocol::Udp)?;
                 (packet.src_addr().into(), packet.dst_addr().into(), payload)
             }
             _ => return None,
@@ -89,10 +90,17 @@ impl<'a> Datagram<'a> {
     }
 }
 
-fn ipv6_payload(mut protocol: IpProtocol, mut payload: &[u8]) -> Option<&[u8]> {
+/// Skips hop-by-hop, routing, and destination-options headers to reach `wanted`.
+pub(super) fn ipv6_payload(
+    mut protocol: IpProtocol,
+    mut payload: &[u8],
+    wanted: IpProtocol,
+) -> Option<&[u8]> {
     loop {
+        if protocol == wanted {
+            return Some(payload);
+        }
         let length = match u8::from(protocol) {
-            17 => return Some(payload),
             0 | 43 | 60 => (usize::from(*payload.get(1)?) + 1) * 8,
             _ => return None,
         };
@@ -112,7 +120,7 @@ pub struct NetDatagram {
     pub payload_length: usize,
 }
 
-fn address_bytes(ip: std::net::IpAddr) -> [u8; 16] {
+pub(super) fn address_bytes(ip: std::net::IpAddr) -> [u8; 16] {
     match ip {
         std::net::IpAddr::V4(ip) => {
             let mut bytes = [0; 16];

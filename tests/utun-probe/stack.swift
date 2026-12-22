@@ -95,7 +95,7 @@ func stackServe(user: uid_t) {
     let finished = Flag()
     let loop = Thread {
         let gateway: [UInt8] = [10, 77, 0, 2]
-        guard let stack = netstack_new(gateway, nowMillis()) else { return }
+        guard let stack = netstack_new(gateway, nil, nowMillis()) else { return }
         var buffer = [UInt8](repeating: 0, count: 4096)
         var packet = [UInt8](repeating: 0, count: 4096)
         var flows: [UInt64: Echo] = [:]

@@ -49,7 +49,13 @@ final class Tunnel: @unchecked Sendable {
             gateway6 = Self.peer6
         }
         let gateway: [UInt8] = Self.gateway.split(separator: ".").compactMap { UInt8($0) }
-        guard let created = netstack_new(gateway, Self.now()) else {
+        // IPv6 stays off in the stack unless the utun got its IPv6 peer.
+        var peer6 = in6_addr()
+        if gateway6 == nil || inet_pton(AF_INET6, Self.peer6, &peer6) != 1 {
+            peer6 = in6_addr()
+        }
+        let gatewayBytes6 = withUnsafeBytes(of: peer6) { Array($0) }
+        guard let created = netstack_new(gateway, gatewayBytes6, Self.now()) else {
             close(utun)
             return false
         }
@@ -83,7 +89,7 @@ final class Tunnel: @unchecked Sendable {
                 guard count > 4 else { break }
                 if let datagram = TunnelDatagram(buffer, count: count) {
                     udp.receive(datagram)
-                } else if buffer[3] == UInt8(AF_INET) {
+                } else if buffer[3] == UInt8(AF_INET) || buffer[3] == UInt8(AF_INET6) {
                     netstack_push(stack, Array(buffer[4 ..< count]), count - 4)
                 }
             }
@@ -114,7 +120,8 @@ final class Tunnel: @unchecked Sendable {
         while true {
             let count = netstack_outbound(stack, &packet, packet.count)
             guard count > 0 else { break }
-            _ = write(utun, [0, 0, 0, UInt8(AF_INET)] + packet[..<count], 4 + count)
+            let family = packet[0] >> 4 == 6 ? UInt8(AF_INET6) : UInt8(AF_INET)
+            _ = write(utun, [0, 0, 0, family] + packet[..<count], 4 + count)
         }
     }
 
@@ -131,8 +138,12 @@ final class Tunnel: @unchecked Sendable {
                 setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
             }
             _ = fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK)
-            let source = Self.address(flow.source_ip, flow.source_port)
-            let destination = Self.address(flow.destination_ip, flow.destination_port)
+            let v6 = flow.version == 6
+            let length = v6 ? 16 : 4
+            let source = storage(Endpoint(bytes: withUnsafeBytes(of: flow.source_ip) { Array($0.prefix(length)) },
+                                          port: flow.source_port), v6: v6)
+            let destination = storage(Endpoint(bytes: withUnsafeBytes(of: flow.destination_ip) { Array($0.prefix(length)) },
+                                               port: flow.destination_port), v6: v6)
             if proxy.submit(pair[1], source: source, destination: destination) {
                 bridges[flow.id] = Bridge(fd: pair[0])
             } else {
@@ -206,19 +217,6 @@ final class Tunnel: @unchecked Sendable {
             return
         }
         bridges[id] = bridge
-    }
-
-    private static func address(_ ip: (UInt8, UInt8, UInt8, UInt8), _ port: UInt16) -> sockaddr_storage {
-        var storage = sockaddr_storage()
-        withUnsafeMutablePointer(to: &storage) {
-            $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { address in
-                address.pointee.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                address.pointee.sin_family = sa_family_t(AF_INET)
-                address.pointee.sin_port = port.bigEndian
-                address.pointee.sin_addr.s_addr = UInt32(ip.0) | UInt32(ip.1) << 8 | UInt32(ip.2) << 16 | UInt32(ip.3) << 24
-            }
-        }
-        return storage
     }
 
     private static func openUtun() -> (Int32, String)? {

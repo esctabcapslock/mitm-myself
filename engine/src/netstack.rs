@@ -1,4 +1,4 @@
-//! User-space TCP/IP stack over raw IPv4 packets (utun). It accepts connections to any
+//! User-space TCP/IP stack over raw IPv4 and IPv6 packets (utun). It accepts connections to any
 //! destination and exposes each as a flow with the original destination.
 pub mod datagram;
 
@@ -9,7 +9,7 @@ use smoltcp::{
     time::Instant,
     wire::{
         HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, IpProtocol, Ipv4Address, Ipv4Packet,
-        TcpPacket,
+        Ipv6Address, Ipv6Packet, TcpPacket,
     },
 };
 use std::{
@@ -78,11 +78,13 @@ pub struct Stack {
     iface: Interface,
     sockets: SocketSet<'static>,
     pending: Vec<SocketHandle>,
+    ipv6: bool,
 }
 
 impl Stack {
-    /// `gateway` is the address the captured side sends to; it only needs to be unused.
-    pub fn new(gateway: [u8; 4], now_ms: i64) -> Self {
+    /// `gateway` and `gateway6` are the addresses the captured side sends to; they only need
+    /// to be unused. An unspecified `gateway6` leaves IPv6 off.
+    pub fn new(gateway: [u8; 4], gateway6: [u8; 16], now_ms: i64) -> Self {
         let mut wire = Wire::default();
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = u64::from_ne_bytes(*b"mitmself");
@@ -92,24 +94,36 @@ impl Stack {
             let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(address), 24));
         });
         let _ = iface.routes_mut().add_default_ipv4_route(address);
+        let address6 = Ipv6Address::from(gateway6);
+        let ipv6 = !address6.is_unspecified();
+        if ipv6 {
+            iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(address6), 64));
+            });
+            let _ = iface.routes_mut().add_default_ipv6_route(address6);
+        }
         iface.set_any_ip(true);
         Self {
             wire,
             iface,
             sockets: SocketSet::new(Vec::new()),
             pending: Vec::new(),
+            ipv6,
         }
     }
 
-    /// Queues one inbound IPv4 packet. A SYN to a new destination gets a listener first.
+    /// Queues one inbound IP packet. A SYN to a new destination gets a listener first.
     pub fn push(&mut self, packet: Vec<u8>) {
+        if !self.ipv6 && packet.first().is_some_and(|byte| byte >> 4 == 6) {
+            return;
+        }
         if let Some((address, port)) = syn_target(&packet) {
             let listening = self.pending.iter().any(|handle| {
                 let socket = self.sockets.get::<tcp::Socket>(*handle);
                 socket.state() == tcp::State::Listen
                     && socket.listen_endpoint()
                         == IpListenEndpoint {
-                            addr: Some(IpAddress::Ipv4(address)),
+                            addr: Some(address),
                             port,
                         }
             });
@@ -119,7 +133,7 @@ impl Stack {
                     tcp::SocketBuffer::new(vec![0; BUFFER]),
                 );
                 let endpoint = IpListenEndpoint {
-                    addr: Some(IpAddress::Ipv4(address)),
+                    addr: Some(address),
                     port,
                 };
                 if socket.listen(endpoint).is_ok() {
@@ -149,13 +163,13 @@ impl Stack {
         let socket = self.sockets.get::<tcp::Socket>(id);
         let (local, remote) = (socket.local_endpoint()?, socket.remote_endpoint()?);
         let to_std = |address: IpAddress, port: u16| match address {
-            IpAddress::Ipv4(v4) => Some(SocketAddr::new(IpAddr::V4(v4), port)),
-            IpAddress::Ipv6(_) => None,
+            IpAddress::Ipv4(v4) => SocketAddr::new(IpAddr::V4(v4), port),
+            IpAddress::Ipv6(v6) => SocketAddr::new(IpAddr::V6(v6), port),
         };
         Some(Flow {
             id,
-            source: to_std(remote.addr, remote.port)?,
-            destination: to_std(local.addr, local.port)?,
+            source: to_std(remote.addr, remote.port),
+            destination: to_std(local.addr, local.port),
         })
     }
 
@@ -201,8 +215,8 @@ impl Stack {
 
 /// C ABI. Flow ids are small integers; the stack owns the sockets.
 pub mod ffi {
-    use super::{Flow, SocketHandle, Stack};
-    use std::{collections::HashMap, net::SocketAddr, slice};
+    use super::{datagram::address_bytes, Flow, SocketHandle, Stack};
+    use std::{collections::HashMap, slice};
 
     pub struct Netstack {
         stack: Stack,
@@ -210,31 +224,37 @@ pub mod ffi {
         next: u64,
     }
 
+    /// Addresses are IPv4 in the first 4 bytes when `version` is 4.
     #[repr(C)]
     pub struct NetFlow {
         pub id: u64,
-        pub source_ip: [u8; 4],
+        pub version: u8,
+        pub source_ip: [u8; 16],
         pub source_port: u16,
-        pub destination_ip: [u8; 4],
+        pub destination_ip: [u8; 16],
         pub destination_port: u16,
     }
 
-    fn octets(address: SocketAddr) -> [u8; 4] {
-        match address {
-            SocketAddr::V4(v4) => v4.ip().octets(),
-            SocketAddr::V6(_) => [0; 4],
-        }
-    }
-
     /// # Safety
-    /// `gateway` must point to 4 readable bytes.
+    /// `gateway` must point to 4 readable bytes and `gateway6` to 16, or be null.
     #[no_mangle]
-    pub unsafe extern "C" fn netstack_new(gateway: *const u8, now_ms: i64) -> *mut Netstack {
+    pub unsafe extern "C" fn netstack_new(
+        gateway: *const u8,
+        gateway6: *const u8,
+        now_ms: i64,
+    ) -> *mut Netstack {
         let gateway: [u8; 4] = slice::from_raw_parts(gateway, 4)
             .try_into()
             .unwrap_or([0; 4]);
+        let gateway6: [u8; 16] = if gateway6.is_null() {
+            [0; 16]
+        } else {
+            slice::from_raw_parts(gateway6, 16)
+                .try_into()
+                .unwrap_or([0; 16])
+        };
         Box::into_raw(Box::new(Netstack {
-            stack: Stack::new(gateway, now_ms),
+            stack: Stack::new(gateway, gateway6, now_ms),
             flows: HashMap::new(),
             next: 1,
         }))
@@ -303,9 +323,10 @@ pub mod ffi {
         this.flows.insert(key, id);
         *out = NetFlow {
             id: key,
-            source_ip: octets(source),
+            version: if destination.is_ipv4() { 4 } else { 6 },
+            source_ip: address_bytes(source.ip()),
             source_port: source.port(),
-            destination_ip: octets(destination),
+            destination_ip: address_bytes(destination.ip()),
             destination_port: destination.port(),
         };
         true
@@ -402,19 +423,34 @@ pub mod ffi {
     }
 }
 
-fn syn_target(packet: &[u8]) -> Option<(Ipv4Address, u16)> {
-    let ip = Ipv4Packet::new_checked(packet).ok()?;
-    if ip.next_header() != IpProtocol::Tcp {
-        return None;
-    }
-    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-    (tcp.syn() && !tcp.ack()).then(|| (ip.dst_addr(), tcp.dst_port()))
+fn syn_target(packet: &[u8]) -> Option<(IpAddress, u16)> {
+    let (destination, payload) = match packet.first()? >> 4 {
+        4 => {
+            let ip = Ipv4Packet::new_checked(packet).ok()?;
+            if ip.next_header() != IpProtocol::Tcp {
+                return None;
+            }
+            (IpAddress::Ipv4(ip.dst_addr()), ip.payload())
+        }
+        6 => {
+            let ip = Ipv6Packet::new_checked(packet).ok()?;
+            let payload = datagram::ipv6_payload(ip.next_header(), ip.payload(), IpProtocol::Tcp)?;
+            (IpAddress::Ipv6(ip.dst_addr()), payload)
+        }
+        _ => return None,
+    };
+    let tcp = TcpPacket::new_checked(payload).ok()?;
+    (tcp.syn() && !tcp.ack()).then(|| (destination, tcp.dst_port()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use smoltcp::wire::Ipv4Address;
+
+    const GATEWAY6: [u8; 16] = [
+        0xfd, 0x5a, 0x6d, 0x69, 0x74, 0x6d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    ];
 
     /// A client stack with a normal address, wired to the server under test.
     struct Client {
@@ -425,19 +461,25 @@ mod tests {
     }
 
     impl Client {
-        fn new(destination: ([u8; 4], u16), source_port: u16) -> Self {
+        fn new(destination: (impl Into<IpAddress>, u16), source_port: u16) -> Self {
             let mut wire = Wire::default();
             let mut iface = Interface::new(
                 Config::new(HardwareAddress::Ip),
                 &mut wire,
                 Instant::from_millis(0),
             );
+            let mut local6 = GATEWAY6;
+            local6[15] = 1;
             iface.update_ip_addrs(|addrs| {
                 let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 77, 0, 1), 24));
+                let _ = addrs.push(IpCidr::new(Ipv6Address::from(local6).into(), 64));
             });
             let _ = iface
                 .routes_mut()
                 .add_default_ipv4_route(Ipv4Address::new(10, 77, 0, 2));
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv6_route(Ipv6Address::from(GATEWAY6));
             let mut sockets = SocketSet::new(Vec::new());
             let mut socket = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0; BUFFER]),
@@ -446,7 +488,7 @@ mod tests {
             socket
                 .connect(
                     iface.context(),
-                    (Ipv4Address::from(destination.0), destination.1),
+                    (destination.0.into(), destination.1),
                     source_port,
                 )
                 .unwrap();
@@ -487,8 +529,8 @@ mod tests {
 
     #[test]
     fn accepts_a_connection_to_an_arbitrary_destination() {
-        let mut server = Stack::new([10, 77, 0, 2], 0);
-        let mut client = Client::new(([192, 0, 2, 1], 443), 40000);
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
+        let mut client = Client::new((Ipv4Address::new(192, 0, 2, 1), 443), 40000);
         let mut clock = 0;
         let flow = pump(&mut client, &mut server, &mut clock).expect("flow accepted");
         assert_eq!(flow.destination, "192.0.2.1:443".parse().unwrap());
@@ -497,9 +539,39 @@ mod tests {
     }
 
     #[test]
+    fn accepts_an_ipv6_connection_and_moves_data() {
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
+        let destination: Ipv6Address = "2001:db8::7".parse().unwrap();
+        let mut client = Client::new((destination, 443), 40000);
+        let mut clock = 0;
+        let flow = pump(&mut client, &mut server, &mut clock).expect("flow accepted");
+        assert_eq!(flow.destination, "[2001:db8::7]:443".parse().unwrap());
+        assert_eq!(flow.source, "[fd5a:6d69:746d::1]:40000".parse().unwrap());
+
+        client.socket().send_slice(b"ping").unwrap();
+        pump(&mut client, &mut server, &mut clock);
+        let mut buffer = [0; 16];
+        let count = server.recv(flow.id, &mut buffer);
+        assert_eq!(&buffer[..count], b"ping");
+        assert_eq!(server.send(flow.id, b"pong"), 4);
+        pump(&mut client, &mut server, &mut clock);
+        let count = client.socket().recv_slice(&mut buffer).unwrap();
+        assert_eq!(&buffer[..count], b"pong");
+    }
+
+    #[test]
+    fn ignores_ipv6_when_no_gateway_is_set() {
+        let mut server = Stack::new([10, 77, 0, 2], [0; 16], 0);
+        let destination: Ipv6Address = "2001:db8::7".parse().unwrap();
+        let mut client = Client::new((destination, 443), 40000);
+        let mut clock = 0;
+        assert!(pump(&mut client, &mut server, &mut clock).is_none());
+    }
+
+    #[test]
     fn moves_data_both_ways_and_closes() {
-        let mut server = Stack::new([10, 77, 0, 2], 0);
-        let mut client = Client::new(([198, 51, 100, 7], 8443), 40000);
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
+        let mut client = Client::new((Ipv4Address::new(198, 51, 100, 7), 8443), 40000);
         let mut clock = 0;
         let flow = pump(&mut client, &mut server, &mut clock).unwrap();
 
@@ -521,11 +593,11 @@ mod tests {
 
     #[test]
     fn keeps_two_connections_to_one_destination_apart() {
-        let mut server = Stack::new([10, 77, 0, 2], 0);
-        let mut first = Client::new(([192, 0, 2, 1], 443), 40000);
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
+        let mut first = Client::new((Ipv4Address::new(192, 0, 2, 1), 443), 40000);
         let mut clock = 0;
         let flow = pump(&mut first, &mut server, &mut clock).unwrap();
-        let mut second = Client::new(([192, 0, 2, 1], 443), 40001);
+        let mut second = Client::new((Ipv4Address::new(192, 0, 2, 1), 443), 40001);
         let other = pump(&mut second, &mut server, &mut clock);
         assert!(other.is_some());
         assert_ne!(other.unwrap().id, flow.id);
@@ -533,7 +605,7 @@ mod tests {
 
     #[test]
     fn ignores_malformed_packets() {
-        let mut server = Stack::new([10, 77, 0, 2], 0);
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
         server.push(vec![0x45, 0, 0]);
         server.push(vec![0; 40]);
         server.poll(10);

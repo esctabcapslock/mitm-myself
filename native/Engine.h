@@ -29,9 +29,10 @@ void quic_initial_free(QuicClientHello *);
 typedef struct Netstack Netstack;
 typedef struct {
     uint64_t id;
-    uint8_t source_ip[4];
+    uint8_t version;
+    uint8_t source_ip[16];
     uint16_t source_port;
-    uint8_t destination_ip[4];
+    uint8_t destination_ip[16];
     uint16_t destination_port;
 } NetFlow;
 typedef struct {
@@ -45,7 +46,7 @@ typedef struct {
 } NetDatagram;
 bool netdatagram_parse(const uint8_t *, size_t, NetDatagram *);
 size_t netdatagram_emit(const NetDatagram *, const uint8_t *, size_t, uint8_t *, size_t);
-Netstack *netstack_new(const uint8_t gateway[4], int64_t now_ms);
+Netstack *netstack_new(const uint8_t gateway[4], const uint8_t *gateway6, int64_t now_ms);
 void netstack_free(Netstack *);
 void netstack_push(Netstack *, const uint8_t *, size_t);
 void netstack_poll(Netstack *, int64_t now_ms);

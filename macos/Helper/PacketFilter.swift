@@ -24,7 +24,7 @@ enum PacketFilter {
 
         """
         if let gateway6 {
-            rules += "pass out route-to (\(interface) \(gateway6)) inet6 proto udp from any to 2000::/3 port 443 user \(user) keep state\n"
+            rules += "pass out route-to (\(interface) \(gateway6)) inet6 proto { tcp, udp } from any to 2000::/3 port 443 user \(user) keep state\n"
         }
         return rules
     }
