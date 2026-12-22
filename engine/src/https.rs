@@ -43,7 +43,7 @@ pub fn relay(
         {
             error
         } else {
-            stage("app TLS (certificate not accepted?)")(error)
+            stage("app TLS")(error)
         }
     })?;
     let (name, ech) = (named.name, named.ech);

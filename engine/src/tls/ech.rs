@@ -482,3 +482,42 @@ fn ech_apps_keep_http2() {
     let inspected = String::from_utf8(inspected).unwrap();
     assert!(inspected.starts_with("GET /a HTTP/2"), "{inspected}");
 }
+
+#[test]
+fn a_malformed_client_hello_is_explained_by_its_extensions() {
+    use std::io::Write;
+    // Two server name extensions, which TLS forbids.
+    let name = b"\x00\x00\x0c\x00\x0a\x00\x00\x07a.example";
+    let mut extensions = Vec::new();
+    for _ in 0..2 {
+        extensions.extend_from_slice(&[0, 0, 0, name.len() as u8 - 3]);
+        extensions.extend_from_slice(&name[3..]);
+    }
+    let mut hello = vec![3, 3];
+    hello.extend_from_slice(&[0; 32]);
+    hello.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+    hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    hello.extend_from_slice(&extensions);
+    let mut message = vec![1, 0];
+    message.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    message.extend_from_slice(&hello);
+    let mut record = vec![22, 3, 1];
+    record.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    record.extend_from_slice(&message);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut issue = |_: &str| Err::<Identity, _>("not reached".to_owned());
+        TlsStream::accept_named(socket, None, &mut issue).map(|named| named.name)
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    client.write_all(&record).unwrap();
+    let reason = server.join().unwrap().unwrap_err().to_string();
+    assert!(reason.contains("extensions 0,0)"), "{reason}");
+    assert!(
+        !reason.contains("rejected the proxy certificate"),
+        "{reason}"
+    );
+}

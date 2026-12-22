@@ -77,6 +77,7 @@ extern "C" {
     fn SSL_read(tls: Handle, output: Handle, size: c_int) -> c_int;
     fn SSL_write(tls: Handle, input: *const c_void, size: c_int) -> c_int;
     fn SSL_CTX_callback_ctrl(context: Handle, command: c_int, callback: NameCallback) -> c_long;
+    fn SSL_CTX_set_msg_callback(context: Handle, callback: MessageCallback);
     fn SSL_get_servername(tls: Handle, kind: c_int) -> *const c_char;
     fn SSL_get0_alpn_selected(tls: Handle, data: *mut *const u8, length: *mut c_uint);
     fn SSL_set_options(tls: Handle, options: u64) -> u64;
@@ -112,6 +113,7 @@ extern "C" {
 }
 
 type NameCallback = extern "C" fn(Handle, *mut c_int, Handle) -> c_int;
+type MessageCallback = extern "C" fn(c_int, c_int, c_int, *const c_void, usize, Handle, Handle);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -235,6 +237,53 @@ pub type Issuer<'a> = dyn FnMut(&str) -> Result<Identity, String> + 'a;
 struct Naming<'a, 'b> {
     issue: &'a mut Issuer<'b>,
     refused: Option<String>,
+    /// The app's ClientHello as received, kept to explain a failed handshake.
+    hello: Option<Vec<u8>>,
+}
+
+/// Copies the app's first ClientHello before OpenSSL parses it.
+extern "C" fn keep_client_hello(
+    sent: c_int,
+    _version: c_int,
+    content_type: c_int,
+    message: *const c_void,
+    length: usize,
+    _tls: Handle,
+    argument: Handle,
+) {
+    const HANDSHAKE: c_int = 22;
+    const CLIENT_HELLO: u8 = 1;
+    if sent != 0 || content_type != HANDSHAKE || message.is_null() || length == 0 {
+        return;
+    }
+    // SAFETY: the argument is the Naming that outlives this handshake, and OpenSSL passes
+    // `length` readable bytes.
+    let naming = unsafe { &mut *argument.cast::<Naming>() };
+    let message = unsafe { std::slice::from_raw_parts(message.cast::<u8>(), length) };
+    if naming.hello.is_none() && message[0] == CLIENT_HELLO {
+        naming.hello = Some(message.to_vec());
+    }
+}
+
+/// Extension types of a ClientHello handshake message in hex, in order, for diagnosis.
+/// Only type numbers are kept, not their contents.
+fn extension_types(message: &[u8]) -> Option<String> {
+    use crate::http3::initial::{length_prefixed, take};
+    let mut message = message;
+    take(&mut message, 1)?;
+    let mut hello = length_prefixed(&mut message, 3)?;
+    take(&mut hello, 34)?;
+    length_prefixed(&mut hello, 1)?;
+    length_prefixed(&mut hello, 2)?;
+    length_prefixed(&mut hello, 1)?;
+    let mut extensions = length_prefixed(&mut hello, 2)?;
+    let mut types = Vec::new();
+    while !extensions.is_empty() {
+        let kind = take(&mut extensions, 2)?;
+        length_prefixed(&mut extensions, 2)?;
+        types.push(format!("{:x}", u16::from_be_bytes([kind[0], kind[1]])));
+    }
+    Some(types.join(","))
 }
 
 /// Runs inside the handshake after ECH decryption, so the name is the inner one if any.
@@ -490,6 +539,7 @@ impl TlsStream {
         let mut naming = Naming {
             issue,
             refused: None,
+            hello: None,
         };
         unsafe {
             ERR_clear_error();
@@ -502,6 +552,9 @@ impl TlsStream {
             }
             SSL_CTX_callback_ctrl(context.0, SET_NAME_CALLBACK, issue_for_name);
             SSL_CTX_ctrl(context.0, SET_NAME_ARGUMENT, 0, (&raw mut naming).cast());
+            const SET_MESSAGE_ARGUMENT: c_int = 16;
+            SSL_CTX_set_msg_callback(context.0, keep_client_hello);
+            SSL_CTX_ctrl(context.0, SET_MESSAGE_ARGUMENT, 0, (&raw mut naming).cast());
             let stream = Self::session(&context, socket)?;
             let tls = stream.tls.0;
             let accepted = SSL_accept(tls) == 1;
@@ -527,8 +580,22 @@ impl TlsStream {
                         name.as_deref().unwrap_or("unknown")
                     )));
                 }
+                // An alert about the certificate means the app does not trust the inspection CA.
+                let hint = if reason.contains("alert")
+                    && (reason.contains("certificate") || reason.contains("unknown ca"))
+                {
+                    "; the app rejected the proxy certificate"
+                } else {
+                    ""
+                };
+                let extensions = naming
+                    .hello
+                    .as_deref()
+                    .and_then(extension_types)
+                    .map(|types| format!("; extensions {types}"))
+                    .unwrap_or_default();
                 return Err(io::Error::other(format!(
-                    "Client TLS handshake failed ({reason})"
+                    "Client TLS handshake failed ({reason}{hint}{extensions})"
                 )));
             }
             let ech = match status {

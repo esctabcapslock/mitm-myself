@@ -590,6 +590,15 @@ pub const ECH_PLAIN_ORIGIN: &str = "server leg without ECH";
 /// Failure reason prefix for a name that only ECH decryption revealed and that is blocked.
 pub const ECH_BLOCKED: &str = "Blocked after ECH";
 
+/// At most `limit` bytes of `text`, cut at a character boundary: stored details are capped.
+fn clipped(text: &str, limit: usize) -> String {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 /// Applies replacement rules to the body of one captured request.
 fn replace_body(inspection: &crate::Engine, request: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
     let body = request
@@ -701,7 +710,7 @@ impl HttpsExchange {
             Ok(transfer) => {
                 self.usage = (transfer.sent, transfer.received);
                 if let (Some(reason), None) = (&transfer.refused, &self.observed) {
-                    self.failure = Some(reason.chars().take(160).collect());
+                    self.failure = Some(clipped(reason, 200));
                     return false;
                 }
                 let mut detail = match transfer.tls {
@@ -725,10 +734,10 @@ impl HttpsExchange {
                 true
             }
             Err(error) => {
-                let reason: String = error.to_string().chars().take(160).collect();
+                let reason = clipped(&error.to_string(), 200);
                 if self.observed.is_some() {
                     // The request was inspected; the exchange stopped afterwards.
-                    self.detail = Some(format!("stopped: {reason}"));
+                    self.detail = Some(clipped(&format!("stopped: {reason}"), 200));
                 }
                 self.failure = Some(reason);
                 false
@@ -798,7 +807,7 @@ impl HttpsExchange {
             return false;
         }
         if let Err(error) = &result {
-            let reason: String = error.to_string().chars().take(160).collect();
+            let reason = clipped(&error.to_string(), 200);
             if observed {
                 self.detail = Some(format!("HTTP/3 · stopped: {reason}"));
             }
@@ -1215,6 +1224,13 @@ mod tests {
             .query("SELECT state,hits,body FROM flows", &[])
             .unwrap();
         assert_eq!(rows, vec![vec!["inspected", "1", ""]]);
+    }
+
+    #[test]
+    fn clipped_reasons_fit_the_detail_limit() {
+        assert_eq!(clipped("abc", 200), "abc");
+        assert_eq!(clipped("가나다", 4), "가");
+        assert_eq!(clipped(&"x".repeat(300), 200).len(), 200);
     }
 
     #[test]
