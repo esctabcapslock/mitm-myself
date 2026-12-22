@@ -112,7 +112,10 @@ impl Request {
             wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
         }
         wire.extend_from_slice(b"Connection: close\r\n\r\n");
-        wire.extend_from_slice(body);
+        // A streamed body follows separately, in its own framing.
+        if self.rest == Rest::None {
+            wire.extend_from_slice(body);
+        }
         wire
     }
 }
@@ -491,6 +494,17 @@ mod tests {
             forward_chunks(&mut b"ping\r\n0\r\n\r\n".as_slice(), &mut out, Some(4)).unwrap();
         assert_eq!(out, b"4\r\nping\r\n0\r\n\r\n");
         assert_eq!(written, out.len() as u64);
+
+        // Chunks buffered before the overflow are not sent unframed ahead of the chunked body.
+        let input = format!(
+            "POST / HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n{MAX_BODY:x}\r\n"
+        );
+        let parsed = request(&mut input.as_bytes(), "example.org", 443).unwrap();
+        assert_eq!(parsed.rest, Rest::Chunked(MAX_BODY as u64));
+        assert_eq!(parsed.body(), b"ping");
+        assert!(parsed
+            .wire(parsed.body(), true)
+            .ends_with(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"));
     }
 
     #[test]
