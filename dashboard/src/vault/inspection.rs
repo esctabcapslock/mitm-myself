@@ -204,8 +204,11 @@ impl Vault {
                         }
                     });
                 });
+                let monitoring = self.monitoring.as_ref().is_some_and(|state| state.active);
                 ui.label(
-                    egui::RichText::new(if enabled {
+                    egui::RichText::new(if enabled && !monitoring {
+                        self.text("Monitoring is off, so nothing is inspected now. New HTTPS connections are inspected once monitoring starts.")
+                    } else if enabled {
                         self.text("Inspects new HTTPS connections from identified apps, subject to your exclusions.")
                     } else {
                         self.text("New HTTPS connections skip inspection.")

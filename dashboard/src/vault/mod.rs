@@ -707,8 +707,12 @@ impl Vault {
     /// Status for the HTTPS Inspection tab, readable without opening it.
     pub fn inspection_status(&self) -> Option<(Tone, &'static str)> {
         let state = self.inspection.as_ref().filter(|_| self.unlocked)?;
-        Some(if state.enabled && state.trust == "trusted" {
+        let monitoring = self.monitoring.as_ref().is_some_and(|state| state.active);
+        Some(if state.enabled && state.trust == "trusted" && monitoring {
             (Tone::Good, self.text("HTTPS inspection is on"))
+        } else if state.enabled && state.trust == "trusted" {
+            // The setting is kept, but nothing reaches the relay until monitoring routes traffic.
+            (Tone::Neutral, self.text("Applies when monitoring starts"))
         } else if !state.has_certificate || state.trust != "trusted" {
             (Tone::Warning, self.text("Setup is not finished"))
         } else {
