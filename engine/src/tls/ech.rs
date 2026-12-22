@@ -514,10 +514,110 @@ fn a_malformed_client_hello_is_explained_by_its_extensions() {
     });
     let mut client = TcpStream::connect(address).unwrap();
     client.write_all(&record).unwrap();
-    let reason = server.join().unwrap().unwrap_err().to_string();
+    let error = server.join().unwrap().unwrap_err();
+    let reason = error.to_string();
     assert!(reason.contains("extensions 0,0)"), "{reason}");
+    let failure = super::HandshakeFailure::of(&error).unwrap();
+    assert_eq!(failure.hello, message);
+    assert!(failure.hello_hex().unwrap().starts_with("0100"));
     assert!(
         !reason.contains("rejected the proxy certificate"),
         "{reason}"
     );
+}
+
+#[link(name = "ssl")]
+extern "C" {
+    fn SSL_get1_session(tls: Handle) -> Handle;
+    fn SSL_set_session(tls: Handle, session: Handle) -> c_int;
+    fn SSL_SESSION_free(session: Handle);
+    fn SSL_read(tls: Handle, output: Handle, size: c_int) -> c_int;
+}
+
+unsafe extern "C" fn free_session(session: Handle) {
+    unsafe { SSL_SESSION_free(session) }
+}
+
+/// One handshake that may resume `session`; returns the new session after reading a byte.
+fn resuming(
+    address: SocketAddr,
+    bundle: &CStr,
+    grease: bool,
+    session: Option<&Owned>,
+) -> (bool, Option<Owned>) {
+    let socket = TcpStream::connect(address).unwrap();
+    unsafe {
+        let context = TlsStream::context(TLS_client_method()).unwrap();
+        configure_origin_trust(&context, Some(bundle), HTTP_1_1).unwrap();
+        let tls = Owned(SSL_new(context.0), SSL_free);
+        assert_eq!(SSL_set_fd(tls.0, socket.as_raw_fd()), 1);
+        configure_origin_name(tls.0, &origin_name("inner.example").unwrap()).unwrap();
+        if grease {
+            SSL_set_options(tls.0, OPTION_GREASE);
+        }
+        if let Some(session) = session {
+            assert_eq!(SSL_set_session(tls.0, session.0), 1);
+        }
+        if SSL_connect(tls.0) != 1 {
+            return (false, None);
+        }
+        // Tickets arrive after the handshake.
+        let mut byte = [0_u8; 1];
+        SSL_read(tls.0, byte.as_mut_ptr().cast(), 1);
+        let session = SSL_get1_session(tls.0);
+        (
+            true,
+            (!session.is_null()).then(|| Owned(session, free_session)),
+        )
+    }
+}
+
+fn resumption_case(grease: bool) -> Vec<io::Result<String>> {
+    use std::io::Write;
+    let fixture = Fixture::new(if grease { "resume-grease" } else { "resume" });
+    let pem = proxy_key();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (certificate, key) = (
+        fixture.root.certificate_der().unwrap(),
+        fixture.root.key_der().unwrap().0.clone(),
+    );
+    let server = thread::spawn(move || {
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().unwrap();
+            let keys = EchKeys::from_pem(&pem).unwrap();
+            let mut issue = |name: &str| {
+                issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
+            };
+            results.push(
+                TlsStream::accept_named(socket, Some(&keys), &mut issue).map(|mut named| {
+                    let _ = named.stream.write_all(b"x");
+                    named.name
+                }),
+            );
+        }
+        results
+    });
+    let (connected, session) = resuming(address, &fixture.bundle, grease, None);
+    assert!(connected);
+    let session = session.expect("a session ticket");
+    let (resumed, _) = resuming(address, &fixture.bundle, grease, Some(&session));
+    let results = server.join().unwrap();
+    assert!(resumed, "{results:?}");
+    results
+}
+
+#[test]
+fn a_ticket_from_an_earlier_connection_falls_back_to_a_full_handshake() {
+    for result in resumption_case(false) {
+        assert_eq!(result.unwrap(), "inner.example");
+    }
+}
+
+#[test]
+fn grease_with_a_stale_ticket_still_connects() {
+    for result in resumption_case(true) {
+        assert_eq!(result.unwrap(), "inner.example");
+    }
 }

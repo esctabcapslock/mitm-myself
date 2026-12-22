@@ -42,6 +42,12 @@ pub fn relay(
             || error.to_string().starts_with(crate::tls::ECH_RETRY_SENT)
         {
             error
+        } else if let Some(failure) = crate::tls::HandshakeFailure::of(&error) {
+            // Keeps the ClientHello so the failure can be diagnosed.
+            io::Error::other(crate::tls::HandshakeFailure {
+                message: format!("app TLS: {}", failure.message),
+                hello: failure.hello.clone(),
+            })
         } else {
             stage("app TLS")(error)
         }

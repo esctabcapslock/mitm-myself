@@ -582,6 +582,9 @@ pub struct HttpsExchange {
     origin_ip: Option<String>,
 }
 
+/// First line of the preview that holds the ClientHello of a failed app handshake.
+pub const HELLO_PREVIEW: &str = "TLS ClientHello from the app (hex)";
+
 /// Detail markers for ECH outcomes; the dashboard looks for these to explain them.
 pub const ECH_ACCEPTED: &str = "ECH accepted, outer name";
 pub const ECH_GREASE: &str = "GREASE ECH";
@@ -735,6 +738,12 @@ impl HttpsExchange {
             }
             Err(error) => {
                 let reason = clipped(&error.to_string(), 200);
+                if let Some(hex) = crate::tls::HandshakeFailure::of(&error)
+                    .and_then(crate::tls::HandshakeFailure::hello_hex)
+                {
+                    // Viewable like a request preview, and kept as briefly.
+                    self.body = Some(format!("{HELLO_PREVIEW}\n\n{hex}"));
+                }
                 if self.observed.is_some() {
                     // The request was inspected; the exchange stopped afterwards.
                     self.detail = Some(clipped(&format!("stopped: {reason}"), 200));

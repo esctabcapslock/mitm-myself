@@ -322,6 +322,42 @@ pub struct Named {
     pub h2: bool,
 }
 
+/// A failed app handshake, with the ClientHello that caused it for diagnosis.
+#[derive(Debug)]
+pub struct HandshakeFailure {
+    pub message: String,
+    /// The ClientHello handshake message as received; empty if none arrived.
+    pub hello: Vec<u8>,
+}
+
+impl std::fmt::Display for HandshakeFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HandshakeFailure {}
+
+impl HandshakeFailure {
+    /// The failure inside `error`, if it is one.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    /// The ClientHello as hex, 32 bytes a line, for the request viewer.
+    pub fn hello_hex(&self) -> Option<String> {
+        if self.hello.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = self
+            .hello
+            .chunks(32)
+            .map(|line| line.iter().map(|byte| format!("{byte:02x}")).collect())
+            .collect();
+        Some(lines.join("\n"))
+    }
+}
+
 /// Prefix of the error for an app whose ECH key the proxy cannot read.
 pub const ECH_RETRY_SENT: &str = "ECH retry sent";
 
@@ -594,9 +630,10 @@ impl TlsStream {
                     .and_then(extension_types)
                     .map(|types| format!("; extensions {types}"))
                     .unwrap_or_default();
-                return Err(io::Error::other(format!(
-                    "Client TLS handshake failed ({reason}{hint}{extensions})"
-                )));
+                return Err(io::Error::other(HandshakeFailure {
+                    message: format!("Client TLS handshake failed ({reason}{hint}{extensions})"),
+                    hello: naming.hello.unwrap_or_default(),
+                }));
             }
             let ech = match status {
                 ECH_STATUS_SUCCESS => Ech::Accepted {
