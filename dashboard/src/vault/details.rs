@@ -73,35 +73,61 @@ impl Vault {
                 ));
             }
             ui.spacing_mut().interact_size.y = 22.0;
-            egui::Grid::new(("flow-details", endpoint, ip))
-                .num_columns(2)
-                .spacing(egui::vec2(GAP_LARGE, 6.0))
-                .show(ui, |ui| {
-                    for (name, value) in &rows {
-                        ui.label(egui::RichText::new(*name).small().color(colors.muted));
-                        ui.horizontal(|ui| {
+            // Rows are laid out one by one rather than in a grid, so a value that wraps onto
+            // several lines makes its own row taller instead of overlapping the next one.
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            let name_width = rows
+                .iter()
+                .map(|(name, _)| {
+                    ui.fonts_mut(|fonts| {
+                        fonts
+                            .layout_no_wrap((*name).to_owned(), font.clone(), colors.muted)
+                            .size()
+                            .x
+                    })
+                })
+                .fold(0.0, f32::max)
+                + GAP_LARGE;
+            let copy_width = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+            for (name, value) in &rows {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(name_width, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(name_width);
+                            ui.label(egui::RichText::new(*name).small().color(colors.muted));
+                        },
+                    );
+                    let value_width = (ui.available_width() - copy_width).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(value_width, ui.spacing().interact_size.y),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(value_width);
+                            // Centers a single line on the copy button; longer values start at the top.
+                            ui.add_space(3.0);
                             ui.add(
                                 egui::Label::new(egui::RichText::new(value).small())
                                     .selectable(true)
                                     .wrap(),
                             );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(icons::COPY).color(colors.muted),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(self.text("Copy"))
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(value.clone());
-                            }
-                        });
-                        ui.end_row();
+                        },
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(icons::COPY).color(colors.muted))
+                                .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(self.text("Copy"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(value.clone());
                     }
                 });
+                ui.add_space(4.0);
+            }
             if state == "inspected" || (failed && has_body) {
                 ui.add_space(GAP);
                 ui.label(
