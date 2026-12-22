@@ -268,6 +268,7 @@ impl TlsStream {
             let stream = Self::session(&context, socket)?;
             let tls = stream.tls.0;
             configure_origin_name(tls, &name)?;
+            ERR_clear_error();
             let result = SSL_connect(tls);
             let error = (result != 1).then(|| SSL_get_error(tls, result));
             let verification = SSL_get_verify_result(tls);

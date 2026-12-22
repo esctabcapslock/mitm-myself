@@ -105,6 +105,7 @@ impl Vault {
         for sql in ["PRAGMA temp_store=MEMORY","PRAGMA journal_mode=DELETE","PRAGMA cache_size=-512","PRAGMA secure_delete=ON","PRAGMA max_page_count=12288",
           "CREATE TABLE IF NOT EXISTS prefs(k TEXT PRIMARY KEY,v TEXT NOT NULL)",
           "CREATE TABLE IF NOT EXISTS flows(id INTEGER PRIMARY KEY,at INTEGER NOT NULL, app TEXT NOT NULL,host TEXT,ip TEXT,proto TEXT,listed INTEGER,state TEXT,hits INTEGER,body TEXT)",
+          "CREATE VIEW IF NOT EXISTS shown AS SELECT * FROM flows WHERE app<>'org.mitmmyself.Vault'",
           "CREATE TABLE IF NOT EXISTS usage(hour INTEGER NOT NULL,app TEXT NOT NULL,up INTEGER NOT NULL,down INTEGER NOT NULL,PRIMARY KEY(hour,app))",
           "CREATE TRIGGER IF NOT EXISTS trim AFTER INSERT ON flows BEGIN DELETE FROM flows WHERE id<=NEW.id-4096; END"] { self.query(sql,&[])?; }
         for column in ["detail", "process"] {
@@ -191,6 +192,14 @@ impl Vault {
             &[app, host, ip, proto, listed, state, &hits, detail.unwrap_or(""), body.unwrap_or(""),
               if process.len() <= 8192 { process } else { "" }],
         )?;
+        // Previews add up to far more than the database may hold, so only the newest are kept.
+        if body.is_some() {
+            self.query(
+                "UPDATE flows SET body=NULL WHERE body IS NOT NULL AND id IN \
+                 (SELECT id FROM flows WHERE body IS NOT NULL ORDER BY id DESC LIMIT -1 OFFSET 150)",
+                &[],
+            )?;
+        }
         self.query("SELECT last_insert_rowid()", &[])?
             .first()
             .and_then(|row| row.first())
@@ -440,7 +449,8 @@ impl Vault {
                 }
                 self.query(
                     "UPDATE flows SET detail=? WHERE id=(SELECT max(id) FROM flows \
-                     WHERE app=? AND host=? AND ip=? AND detail IS NULL AND state<>'inspected')",
+                     WHERE app=? AND host=? AND ip=? AND detail IS NULL AND state<>'inspected' \
+                     AND at>=unixepoch()-120)",
                     &[detail, field("app")?, field("host")?, field("ip")?],
                 )?;
                 Ok(json!(true))
@@ -451,8 +461,8 @@ impl Vault {
                 Ok(json!(true))
             }
             "snapshot" => Ok(json!({
-                "recent":self.query("SELECT at,app,host,ip,proto,listed,state,hits,id,coalesce(detail,''),body IS NOT NULL,coalesce(process,'') FROM flows WHERE app<>'org.mitmmyself.Vault' ORDER BY id DESC LIMIT 120",&[])?,
-                "stats":self.query("SELECT ip,proto,count(*) FROM flows WHERE app<>'org.mitmmyself.Vault' GROUP BY ip,proto ORDER BY count(*) DESC LIMIT 120",&[])?,
+                "recent":self.query("SELECT at,app,host,ip,proto,listed,state,hits,id,coalesce(detail,''),body IS NOT NULL,coalesce(process,'') FROM shown ORDER BY id DESC LIMIT 120",&[])?,
+                "stats":self.query("SELECT ip,proto,count(*) FROM shown GROUP BY ip,proto ORDER BY count(*) DESC LIMIT 120",&[])?,
                 "activity":self.activity()?,
             })),
             _ => Err(()),
@@ -470,19 +480,19 @@ impl Vault {
         Ok(json!({
             "liveEnd": current,
             "hourStart": hour.to_string(),
-            "live": self.query("SELECT at/5*5,count(*) FROM flows WHERE at>=? AND at<? AND app<>'org.mitmmyself.Vault' GROUP BY 1", &[&live_start, &current])?,
-            "hourly": self.query("SELECT at/3600*3600,count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1", &[&hourly_start])?,
-            "totals": self.query("SELECT count(*),count(CASE WHEN state='inspected' THEN 1 END),count(CASE WHEN state='blocked' THEN 1 END) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault'", &[&day_start])?,
+            "live": self.query("SELECT at/5*5,count(*) FROM shown WHERE at>=? AND at<? GROUP BY 1", &[&live_start, &current])?,
+            "hourly": self.query("SELECT at/3600*3600,count(*) FROM shown WHERE at>=? GROUP BY 1", &[&hourly_start])?,
+            "totals": self.query("SELECT count(*),count(CASE WHEN state='inspected' THEN 1 END),count(CASE WHEN state='blocked' THEN 1 END) FROM shown WHERE at>=?", &[&day_start])?,
             "protocols": self.query("SELECT CASE
                 WHEN state='inspected' AND proto='UDP' THEN 'HTTP/3/UDP'
                 WHEN state='inspected' THEN 'HTTPS/' || proto
                 WHEN state IN ('tls','inspectionFailed') OR host<>'' THEN 'TLS/' || proto
-                ELSE proto END, count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1", &[&day_start])?,
+                ELSE proto END, count(*) FROM shown WHERE at>=? GROUP BY 1 ORDER BY 2 DESC,1", &[&day_start])?,
             "ipFamilies": self.query("SELECT CASE WHEN instr(ip,':')>0 THEN 'IPv6' ELSE 'IPv4' END, count(*)
-                FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' AND (instr(ip,':')>0 OR instr(ip,'.')>0) GROUP BY 1", &[&day_start])?,
-            "apps": self.query("SELECT app,count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
+                FROM shown WHERE at>=? AND (instr(ip,':')>0 OR instr(ip,'.')>0) GROUP BY 1", &[&day_start])?,
+            "apps": self.query("SELECT app,count(*) FROM shown WHERE at>=? GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
             "appBytes": self.query("SELECT app,sum(up+down) FROM usage WHERE hour>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&hourly_start])?,
-            "destinations": self.query("SELECT coalesce(nullif(host,''),ip),count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
+            "destinations": self.query("SELECT coalesce(nullif(host,''),ip),count(*) FROM shown WHERE at>=? GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
         }))
     }
 }
@@ -534,7 +544,7 @@ impl HttpsExchange {
             ca_bundle,
             |request| {
                 let hits = inspection.hits(request);
-                let preview = crate::https::redacted_preview(request);
+                let preview = crate::preview::redacted_preview(request);
                 if let Some((callback, context)) = seen {
                     let text = |value: &str| CString::new(value.replace('\0', "\u{FFFD}")).ok();
                     if let (Some(address), Some(body)) = (text(&ip), text(&preview)) {
@@ -563,10 +573,14 @@ impl HttpsExchange {
         match result {
             Ok(transfer) => {
                 self.usage = (transfer.sent, transfer.received);
-                self.detail = Some(match transfer.tls {
+                let mut detail = match transfer.tls {
                     Some(tls) => format!("HTTP/1.1 · {tls}"),
                     None => "HTTP/1.1".to_owned(),
-                });
+                };
+                if transfer.partial {
+                    detail.push_str(" · body not fully inspected");
+                }
+                self.detail = Some(detail);
                 true
             }
             Err(error) => {
@@ -638,6 +652,7 @@ impl HttpsExchange {
             }
             if self.usage != (0, 0) {
                 vault.record_usage(&self.app, self.usage.0, self.usage.1)?;
+                self.usage = (0, 0);
             }
             return Ok(());
         }
@@ -1067,7 +1082,7 @@ mod tests {
         assert!(!handle.is_null());
         let mut vault = unsafe { Box::from_raw(handle) };
 
-        let preview = crate::https::redacted_preview(
+        let preview = crate::preview::redacted_preview(
             b"POST /a HTTP/1.1\r\nHost: example.org\r\nAuthorization: Bearer synthetic\r\nCookie: a=1\r\n\r\nname=ann",
         );
         assert!(preview.contains("Host: example.org"));

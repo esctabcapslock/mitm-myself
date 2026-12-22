@@ -13,20 +13,25 @@ enum NodeTrust {
     enum Shell {
         case zsh, bash, fish
 
-        static var login: Self? {
+        /// The login shell's name, such as `zsh`.
+        static var loginName: String? {
             guard let entry = getpwuid(getuid()), let path = entry.pointee.pw_shell else { return nil }
-            switch URL(fileURLWithPath: String(cString: path)).lastPathComponent {
-            case "zsh": return .zsh
-            case "bash": return .bash
-            case "fish": return .fish
-            default: return nil
+            return URL(fileURLWithPath: String(cString: path)).lastPathComponent
+        }
+
+        static var login: Self? {
+            switch loginName {
+            case "zsh": .zsh
+            case "bash": .bash
+            case "fish": .fish
+            default: nil
             }
         }
 
         var file: URL {
             switch self {
             case .zsh: home.appendingPathComponent(".zshenv")
-            case .bash: home.appendingPathComponent(".bash_profile")
+            case .bash: NodeTrust.bashProfile
             case .fish: home.appendingPathComponent(".config/fish/conf.d/mitm-myself.fish")
             }
         }
@@ -34,7 +39,7 @@ enum NodeTrust {
         var display: String {
             switch self {
             case .zsh: "~/.zshenv"
-            case .bash: "~/.bash_profile"
+            case .bash: "~/" + NodeTrust.bashProfile.lastPathComponent
             case .fish: "~/.config/fish/conf.d/mitm-myself.fish"
             }
         }
@@ -59,9 +64,27 @@ enum NodeTrust {
         home.appendingPathComponent("Library/Application Support/mitm-myself/local-ca.pem")
     }
 
+    /// The file a bash login shell reads first. A new `.bash_profile` would hide `.profile`,
+    /// so an existing file is preferred.
+    static var bashProfile: URL {
+        let names = [".bash_profile", ".bash_login", ".profile"].map { home.appendingPathComponent($0) }
+        return names.first { FileManager.default.fileExists(atPath: $0.path) } ?? names[0]
+    }
+
     /// Profiles an earlier version or another shell may have written to.
     private static var profiles: [URL] {
-        [".zshrc", ".zshenv", ".bash_profile"].map { home.appendingPathComponent($0) }
+        [".zshrc", ".zshenv", ".bash_profile", ".bash_login", ".profile"].map { home.appendingPathComponent($0) }
+    }
+
+    /// Writes a profile atomically without replacing a symbolic link (as dotfile managers
+    /// create) and keeps the file's permissions.
+    static func save(_ text: String, to file: URL) throws {
+        let target = file.resolvingSymlinksInPath()
+        let permissions = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions]
+        try text.write(to: target, atomically: true, encoding: .utf8)
+        if let permissions {
+            try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: target.path)
+        }
     }
 
     /// The file that is written for this user, or the login shell's name if it is not supported.
@@ -69,8 +92,7 @@ enum NodeTrust {
         if let shell = Shell.login {
             return shell.display
         }
-        guard let entry = getpwuid(getuid()), let path = entry.pointee.pw_shell else { return "" }
-        return URL(fileURLWithPath: String(cString: path)).lastPathComponent
+        return Shell.loginName ?? ""
     }
 
     static func pemText(_ der: Data) -> String {
@@ -101,7 +123,7 @@ enum NodeTrust {
         guard let current = try? String(contentsOf: file, encoding: .utf8) else { return }
         let (outside, found) = strip(current)
         if found {
-            try outside.write(to: file, atomically: true, encoding: .utf8)
+            try NodeTrust.save(outside, to: file)
         }
     }
 
@@ -127,12 +149,12 @@ enum NodeTrust {
             try fileManager.createDirectory(at: pem.deletingLastPathComponent(), withIntermediateDirectories: true)
             let text = pemText(der)
             if (try? String(contentsOf: pem, encoding: .utf8)) != text {
-                try text.write(to: pem, atomically: true, encoding: .utf8)
+                try NodeTrust.save(text, to: pem)
             }
             let block = "\(begin)\n\(shell.line)\n\(end)\n"
             if shell == .fish {
                 if (try? String(contentsOf: shell.file, encoding: .utf8)) != block {
-                    try block.write(to: shell.file, atomically: true, encoding: .utf8)
+                    try NodeTrust.save(block, to: shell.file)
                 }
             } else {
                 let current = (try? String(contentsOf: shell.file, encoding: .utf8)) ?? ""
@@ -140,7 +162,7 @@ enum NodeTrust {
                 let base = outside.hasSuffix("\n") || outside.isEmpty ? outside : outside + "\n"
                 let updated = base + block
                 if updated != current {
-                    try updated.write(to: shell.file, atomically: true, encoding: .utf8)
+                    try NodeTrust.save(updated, to: shell.file)
                 }
             }
             // Earlier versions wrote ~/.zshrc, and the login shell may have changed since.
@@ -167,71 +189,6 @@ enum NodeTrust {
                 try FileManager.default.removeItem(at: pem)
             }
             return .off
-        } catch {
-            return .failed
-        }
-    }
-}
-
-/// Opts uv into the macOS certificate store for new shell processes.
-enum UvTrust {
-    private static let begin = "# >>> mitm-myself uv >>>"
-    private static let end = "# <<< mitm-myself uv <<<"
-
-    private static func profile(_ shell: NodeTrust.Shell) -> URL {
-        guard shell == .fish else { return shell.file }
-        return shell.file.deletingLastPathComponent().appendingPathComponent("mitm-myself-uv.fish")
-    }
-
-    static var target: String {
-        guard NodeTrust.Shell.login == .fish else { return NodeTrust.target }
-        return "~/.config/fish/conf.d/mitm-myself-uv.fish"
-    }
-
-    static func configure(_ enabled: Bool) -> NodeTrust.Result {
-        let login = NodeTrust.Shell.login
-        guard !enabled || login != nil else { return .unsupported }
-        let files = FileManager.default
-        do {
-            for shell: NodeTrust.Shell in [.zsh, .bash, .fish] {
-                let file = profile(shell)
-                let exists = files.fileExists(atPath: file.path)
-                let current = exists ? try String(contentsOf: file, encoding: .utf8) : ""
-                let markers = current.split(whereSeparator: \.isNewline).filter {
-                    $0 == begin || $0 == end
-                }
-                guard markers.isEmpty || Array(markers) == [Substring(begin), Substring(end)] else {
-                    return .failed
-                }
-                let (outside, found) = NodeTrust.strip(current, begin: begin, end: end)
-                guard enabled, shell == login else {
-                    if found {
-                        try outside.write(to: file, atomically: true, encoding: .utf8)
-                    }
-                    continue
-                }
-                if outside.split(whereSeparator: \.isNewline).contains(where: { row in
-                    let line = row.trimmingCharacters(in: .whitespaces)
-                    return !line.hasPrefix("#") && (line.contains("UV_SYSTEM_CERTS") || line.contains("UV_NATIVE_TLS"))
-                }) {
-                    if found {
-                        try outside.write(to: file, atomically: true, encoding: .utf8)
-                    }
-                    return .conflict
-                }
-                let command = if shell == .fish {
-                    "if not set -q UV_SYSTEM_CERTS; and not set -q UV_NATIVE_TLS\n    set -gx UV_SYSTEM_CERTS true\nend"
-                } else {
-                    "if [ \"${UV_SYSTEM_CERTS+x}\" != x ] && [ \"${UV_NATIVE_TLS+x}\" != x ]; then\n    export UV_SYSTEM_CERTS=true\nfi"
-                }
-                let base = outside.isEmpty || outside.hasSuffix("\n") ? outside : outside + "\n"
-                let updated = base + "\(begin)\n\(command)\n\(end)\n"
-                if updated != current {
-                    try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try updated.write(to: file, atomically: true, encoding: .utf8)
-                }
-            }
-            return enabled ? .ready : .off
         } catch {
             return .failed
         }

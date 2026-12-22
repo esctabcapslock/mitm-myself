@@ -1,0 +1,263 @@
+//! The connection detail panel.
+use super::*;
+
+impl Vault {
+    /// Opened connection: protocol, TLS session, and the request kept for ten minutes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn details_ui(
+        &self,
+        ui: &mut egui::Ui,
+        history: &Snapshot,
+        app: &str,
+        endpoint: &str,
+        ip: &str,
+        protocol: &str,
+        recorded_at: &str,
+        state: &str,
+        reason: &str,
+        has_body: bool,
+        process: &str,
+    ) {
+        let colors = theme::palette(ui);
+        components::card(ui, |ui| {
+            let failed = state == "inspectionFailed";
+            let mut rows = vec![
+                (self.text("Destination"), endpoint.to_owned()),
+                (self.text("IP address"), ip.to_owned()),
+                (self.text("App"), {
+                    let name = history.app_name(app);
+                    if name == app {
+                        app.to_owned()
+                    } else {
+                        format!("{name} ({app})")
+                    }
+                }),
+                (self.text("Protocol"), protocol.to_owned()),
+                (self.text("Time"), recorded_at.to_owned()),
+            ];
+            if let Ok(process) = serde_json::from_str::<HashMap<String, String>>(process) {
+                for (key, label) in [
+                    ("pid", self.text("Process ID")),
+                    ("executable", self.text("Executable")),
+                    ("parent", self.text("Parent process")),
+                    ("bundleId", self.text("Bundle ID")),
+                    ("signingId", self.text("Signing ID")),
+                ] {
+                    if let Some(value) = process.get(key) {
+                        rows.push((label, value.to_owned()));
+                    }
+                }
+                if !process.contains_key("signingId") {
+                    rows.push((
+                        self.text("Identification"),
+                        if process.contains_key("pid") {
+                            self.text("Process found, signing ID unavailable")
+                        } else {
+                            self.text("Socket owner unavailable")
+                        }
+                        .to_owned(),
+                    ));
+                }
+            }
+            if failed {
+                rows.push((
+                    self.text("Why it failed"),
+                    if reason.is_empty() {
+                        self.text("Not recorded").to_owned()
+                    } else {
+                        reason.to_owned()
+                    },
+                ));
+            }
+            ui.spacing_mut().interact_size.y = 22.0;
+            egui::Grid::new(("flow-details", endpoint, ip))
+                .num_columns(2)
+                .spacing(egui::vec2(GAP_LARGE, 6.0))
+                .show(ui, |ui| {
+                    for (name, value) in &rows {
+                        ui.label(egui::RichText::new(*name).small().color(colors.muted));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(value).small())
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(icons::COPY).color(colors.muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(self.text("Copy"))
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(value.clone());
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            if state == "inspected" || (failed && has_body) {
+                ui.add_space(GAP);
+                ui.label(
+                    egui::RichText::new(
+                        self.text("Request · 10 min retention · Credentials hidden"),
+                    )
+                    .small()
+                    .color(colors.muted),
+                );
+                match (&self.flow_body, has_body) {
+                    (_, false) | (None, _) => {
+                        ui.label(
+                            self.text(
+                                "The request was removed after 10 minutes or is not available.",
+                            ),
+                        );
+                    }
+                    (Some((_, None)), _) => {
+                        ui.spinner();
+                    }
+                    (Some((_, Some(text))), _) if text.is_empty() => {
+                        ui.label(self.text("No request text."));
+                    }
+                    (Some((id, Some(preview))), _) => {
+                        preview.show(ui, *id, |english| self.text(english));
+                    }
+                }
+            }
+        });
+        ui.add_space(GAP);
+    }
+
+    pub(super) fn close_connection(&mut self) {
+        self.expanded = None;
+        self.selected_connection = None;
+        self.flow_body = None;
+    }
+
+    pub(super) fn connection_panel(&mut self, ui: &mut egui::Ui) {
+        let (Some(history), Some(saved)) = (&self.history, &self.selected_connection) else {
+            return;
+        };
+        let row = history
+            .recent
+            .iter()
+            .find(|row| row.8 == saved.8)
+            .unwrap_or(saved);
+        let Connection(time, app, host, ip, transport, _, state, _, id, detail, has_body, process) =
+            row;
+        let current_time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok();
+        let expired = time
+            .parse::<u64>()
+            .ok()
+            .zip(current_time)
+            .is_some_and(|(recorded, now)| now.as_secs().saturating_sub(recorded) > 600);
+        if expired {
+            self.flow_body = None;
+        }
+        let (_, protocol) = self.protocol_label(
+            state,
+            &transport.to_ascii_uppercase(),
+            !host.is_empty(),
+            detail,
+        );
+        let wide = ui.available_width() >= 740.0;
+        let axis = if wide {
+            ui.available_width()
+        } else {
+            ui.available_height()
+        };
+        let id_salt = ("connection-split", wide, self.details_enlarged);
+        let panel = if wide {
+            egui::Panel::right(id_salt)
+        } else {
+            egui::Panel::bottom(id_salt)
+        };
+        let panel = if self.details_enlarged {
+            panel.exact_size(axis * if wide { 0.60 } else { 0.55 })
+        } else if wide {
+            panel
+                .default_size(axis * 0.46)
+                .size_range(320.0..=(axis - 300.0).min(axis * 0.60))
+        } else {
+            panel
+                .default_size(axis * 0.40)
+                .size_range(axis * 0.3..=axis * 0.55)
+        };
+        let destination = if host.is_empty() { ip } else { host };
+        let (close, resize) = panel
+            .resizable(!self.details_enlarged)
+            .show(ui, |ui| {
+                let mut close = false;
+                let mut resize = false;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 30.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        close =
+                            components::icon_button(ui, true, icons::X, self.text("Close details"));
+                        let (icon, label) = if self.details_enlarged {
+                            (icons::ARROWS_IN, self.text("Restore details size"))
+                        } else {
+                            (icons::ARROWS_OUT, self.text("Enlarge details"))
+                        };
+                        resize = components::icon_button(ui, true, icon, label);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 30.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let heading =
+                                    format!("{} · {destination}", self.text("Connection details"));
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&heading).strong())
+                                        .truncate(),
+                                )
+                                .on_hover_text(heading);
+                            },
+                        );
+                    },
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt(("connection-details", id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.details_ui(
+                            ui,
+                            history,
+                            app,
+                            destination,
+                            ip,
+                            &protocol,
+                            history.dates.get(time).unwrap_or(time),
+                            state,
+                            if state == "inspectionFailed" {
+                                detail
+                            } else {
+                                ""
+                            },
+                            has_body == "1" && !expired,
+                            process,
+                        );
+                    });
+                (close, resize)
+            })
+            .inner;
+        if resize {
+            self.details_enlarged = !self.details_enlarged;
+            ui.ctx().request_repaint();
+        }
+        if close {
+            self.close_connection();
+        } else if let Some(id) = self
+            .expanded
+            .filter(|_| has_body == "1" && !expired && self.flow_body.is_none())
+        {
+            self.flow_body = Some((id, None));
+            self.send(Operation::FlowBody, id.to_string().as_bytes());
+        }
+    }
+}

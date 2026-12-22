@@ -277,6 +277,7 @@ pub mod http3;
 pub mod https;
 
 pub mod netstack;
+pub mod preview;
 pub mod tls;
 mod vault;
 

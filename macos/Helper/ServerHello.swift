@@ -5,7 +5,9 @@ import Foundation
 enum ServerHello {
     static func describe(_ bytes: [UInt8]) -> String? {
         // Record header (5), handshake header (4), legacy version (2), random (32), session ID.
-        guard bytes.count > 43, bytes[0] == 0x16, bytes[5] == 0x02 else { return nil }
+        guard bytes.count > 43, bytes[0] == 0x16, bytes[5] == 0x02,
+              bytes[11 ..< 43] != retryRandom
+        else { return nil }
         var index = 43
         index += 1 + Int(bytes[index])
         guard bytes.count >= index + 3 else { return nil }
@@ -27,6 +29,12 @@ enum ServerHello {
         guard let name = versionName(version) else { return nil }
         return "\(name) · \(cipherName(suite))"
     }
+
+    /// A HelloRetryRequest carries this fixed random and does not name the final cipher suite.
+    private static let retryRandom: ArraySlice<UInt8> = [
+        0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+        0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+    ][...]
 
     private static func versionName(_ value: UInt16) -> String? {
         switch value {

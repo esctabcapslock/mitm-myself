@@ -25,7 +25,7 @@ var arguments = CommandLine.arguments.dropFirst().makeIterator()
 while let argument = arguments.next() {
     switch argument {
     case "--no-pf", "--utun", "--managed": flags.insert(argument)
-    case "--user", "--client-requirement", "--socket-path", "--config-dir", "--destination":
+    case "--user", "--client-requirement", "--vault-requirement", "--socket-path", "--config-dir", "--destination":
         guard let value = arguments.next() else { fail("missing option value", detail: "\(argument) needs a value") }
         options[argument] = value
     default: fail("unknown argument", detail: "unknown argument \(argument)")
@@ -87,7 +87,8 @@ if let text = options["--destination"] {
     override = storage
 }
 
-let proxy = Proxy(settings: settings, control: control, user: user, destinationOverride: override)
+let proxy = Proxy(settings: settings, control: control, user: user, destinationOverride: override,
+                  vaultRequirement: options["--vault-requirement"])
 if let managedTunnel {
     managedTunnel.proxy = proxy
 }

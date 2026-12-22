@@ -19,4 +19,4 @@ swiftc "${flags[@]}" -import-objc-header native/Engine.h macos/Vault/{Protocol,N
 swiftc "${flags[@]}" -import-objc-header native/Engine.h macos/Helper/*.swift macos/Shared/{FdTransfer,HelperProtocol,ServerName}.swift
 swiftc "${flags[@]}" -D CONNECTION_DIAGNOSTICS -import-objc-header native/Engine.h macos/Vault/{Protocol,Network,Passphrase,TouchID,main}.swift
 swiftc "${flags[@]}" -D CONNECTION_DIAGNOSTICS -import-objc-header native/Engine.h macos/Helper/*.swift macos/Shared/{FdTransfer,HelperProtocol,ServerName}.swift
-swiftc "${flags[@]}" macos/Vault/{Protocol,Client}.swift macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,InspectionModel,NodeTrust,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift
+swiftc "${flags[@]}" macos/Vault/{Protocol,Client}.swift macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,InspectionModel,NodeTrust,UvTrust,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift

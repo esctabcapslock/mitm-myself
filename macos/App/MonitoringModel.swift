@@ -52,6 +52,7 @@ class MonitoringModel: ObservableObject {
         }
         let update = installed != nil &&
             (installed?.requirement != dashboardRequirement ||
+                installed?.vaultRequirement != MonitoringInstaller.vaultRequirement ||
                 installedHelperIdentifier.map { $0 != bundledHelper.identifier } == true)
         if helperUpdateAvailable != update {
             helperUpdateAvailable = update

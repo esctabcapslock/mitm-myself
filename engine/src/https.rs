@@ -2,9 +2,9 @@
 use crate::{certificate::Identity, tls::TlsStream};
 use std::{
     ffi::CStr,
-    fmt::Write as _,
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -37,6 +37,44 @@ fn read_line(
     Ok(())
 }
 
+/// Bytes all connections may hold in request buffers together. A body that does not fit is
+/// streamed without inspection instead of growing memory without bound.
+const BUFFER_BUDGET: usize = 256 * 1024 * 1024;
+static BUFFERED: AtomicUsize = AtomicUsize::new(0);
+
+/// A share of the buffer budget, returned when dropped.
+#[derive(Default)]
+struct Budget(usize);
+
+impl Budget {
+    fn take(&mut self, bytes: usize) -> bool {
+        let mut used = BUFFERED.load(Ordering::Relaxed);
+        loop {
+            if used.saturating_add(bytes) > BUFFER_BUDGET {
+                return false;
+            }
+            match BUFFERED.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.0 += bytes;
+                    return true;
+                }
+                Err(now) => used = now,
+            }
+        }
+    }
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        BUFFERED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 /// A body that is forwarded as it arrives instead of being held for inspection.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Rest {
@@ -47,6 +85,7 @@ enum Rest {
 }
 
 struct Request {
+    _budget: Budget,
     /// Content-Encoding as received, if any.
     encoding: Option<String>,
     rest: Rest,
@@ -163,6 +202,9 @@ fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::Result<Reque
                 continue;
             }
             "content-encoding" => {
+                if encoding.is_some() {
+                    return Err(invalid_request());
+                }
                 // Forwarded again only if the body is left as it was.
                 encoding = Some(text_value.to_owned());
                 continue;
@@ -191,6 +233,7 @@ fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::Result<Reque
     let body_len = content_length.unwrap_or(0);
     let header_len = headers.len();
     let mut rest = Rest::None;
+    let mut budget = Budget::default();
     let mut has_length = content_length.is_some();
     if chunked {
         // Decoded into one buffered body so it can be inspected and replaced like any other.
@@ -214,7 +257,8 @@ fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::Result<Reque
                 }
                 break;
             }
-            if total as u64 + size > MAX_BODY as u64 {
+            if (total as u64).saturating_add(size) > MAX_BODY as u64 || !budget.take(size as usize)
+            {
                 rest = Rest::Chunked(size);
                 has_length = false;
                 break;
@@ -229,13 +273,14 @@ fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::Result<Reque
             }
             total += size as usize;
         }
-    } else if body_len > MAX_BODY {
+    } else if body_len > MAX_BODY || !budget.take(body_len) {
         rest = Rest::Length(body_len as u64);
     } else {
         headers.resize(header_len + body_len, 0);
         reader.read_exact(&mut headers[header_len..])?;
     }
     Ok(Request {
+        _budget: budget,
         encoding,
         rest,
         inspected: headers,
@@ -258,21 +303,24 @@ fn read_limited(reader: impl Read) -> Option<Vec<u8>> {
 /// Decodes a body that carries gzip, deflate, br, or zstd, or a list of them.
 /// Returns `None` for an unknown coding or invalid data.
 fn decode_body(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
-    let mut current = data.to_vec();
+    let mut current = std::borrow::Cow::Borrowed(data);
     // The list is in the order the codings were applied, so undo them from the end.
     for coding in encoding.rsplit(',') {
         current = match coding.trim().to_ascii_lowercase().as_str() {
             "" | "identity" => current,
-            "gzip" | "x-gzip" => read_limited(flate2::read::MultiGzDecoder::new(&current[..]))?,
+            "gzip" | "x-gzip" => read_limited(flate2::read::MultiGzDecoder::new(&*current))?.into(),
             // Some senders omit the zlib wrapper that HTTP calls for.
-            "deflate" => read_limited(flate2::read::ZlibDecoder::new(&current[..]))
-                .or_else(|| read_limited(flate2::read::DeflateDecoder::new(&current[..])))?,
-            "br" => read_limited(brotli_decompressor::Decompressor::new(&current[..], 4096))?,
-            "zstd" => read_limited(ruzstd::decoding::StreamingDecoder::new(&current[..]).ok()?)?,
+            "deflate" => read_limited(flate2::read::ZlibDecoder::new(&*current))
+                .or_else(|| read_limited(flate2::read::DeflateDecoder::new(&*current)))?
+                .into(),
+            "br" => read_limited(brotli_decompressor::Decompressor::new(&*current, 4096))?.into(),
+            "zstd" => {
+                read_limited(ruzstd::decoding::StreamingDecoder::new(&*current).ok()?)?.into()
+            }
             _ => return None,
         };
     }
-    Some(current)
+    Some(current.into_owned())
 }
 
 /// Relays one exchange between an intercepted client socket and its origin socket.
@@ -314,8 +362,11 @@ pub fn relay(
         }
         None => inspect(&captured.inspected)?,
     };
-    // Streamed bodies cannot be replaced.
-    let replacement = replacement.filter(|_| captured.rest == Rest::None);
+    // Streamed bodies cannot be replaced, and neither can ones whose coding is not understood:
+    // the replacement would be sent under the wrong label.
+    let replacement = replacement.filter(|_| {
+        captured.rest == Rest::None && (captured.encoding.is_none() || decoded.is_some())
+    });
     let forwarded = captured.wire(
         replacement.as_deref().unwrap_or(captured.body()),
         replacement.is_none(),
@@ -364,6 +415,7 @@ pub fn relay(
         sent,
         received,
         tls: upstream.description(),
+        partial: captured.rest != Rest::None || (captured.encoding.is_some() && decoded.is_none()),
     })
 }
 
@@ -381,7 +433,12 @@ fn chunk_size(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<u64> 
     std::str::from_utf8(&line[..line.len() - 2])
         .ok()
         .and_then(|text| text.split(';').next())
-        .and_then(|text| u64::from_str_radix(text.trim(), 16).ok())
+        .map(str::trim)
+        // `from_str_radix` also takes a sign; framing allows hex digits only.
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|text| u64::from_str_radix(text, 16).ok())
+        // Keeps `size + 2` and the casts below from overflowing.
+        .filter(|size| *size <= i64::MAX as u64)
         .ok_or_else(invalid_request)
 }
 
@@ -419,8 +476,9 @@ fn forward_chunks(
             }
         }
         // The chunk data and its closing CRLF.
-        let copied = io::copy(&mut reader.by_ref().take(size + 2), writer)?;
-        if copied != size + 2 {
+        let wanted = size.checked_add(2).ok_or_else(invalid_request)?;
+        let copied = io::copy(&mut reader.by_ref().take(wanted), writer)?;
+        if copied != wanted {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         written += copied;
@@ -432,70 +490,8 @@ pub struct Transfer {
     pub sent: u64,
     pub received: u64,
     pub tls: Option<String>,
-}
-
-/// Request text for display: header values that carry credentials are replaced, and the
-/// text is cut at 64 KiB on a character boundary.
-pub fn redacted_preview(request: &[u8]) -> String {
-    const LIMIT: usize = 65_536;
-    const SECRET: [&str; 6] = [
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-    ];
-    let boundary = request.windows(4).position(|bytes| bytes == b"\r\n\r\n");
-    let (head, rest) = match boundary {
-        Some(end) => (&request[..end], &request[end + 4..]),
-        None => (request, &[][..]),
-    };
-    let head = String::from_utf8_lossy(head);
-    let mut out = String::new();
-    for (index, line) in head.split("\r\n").enumerate() {
-        match line.split_once(':') {
-            Some((name, _))
-                if index > 0 && SECRET.contains(&name.trim().to_ascii_lowercase().as_str()) =>
-            {
-                out.push_str(name);
-                out.push_str(": [redacted]");
-            }
-            _ => out.push_str(line),
-        }
-        out.push('\n');
-    }
-    out.push('\n');
-    match std::str::from_utf8(rest) {
-        Ok(body)
-            if !body
-                .chars()
-                .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n')) =>
-        {
-            out.push_str(body);
-        }
-        _ => {
-            const BINARY_PREFIX: &str = "\n[binary body: hex]\n";
-            out.insert_str(0, BINARY_PREFIX);
-            let count = rest.len().min(LIMIT.saturating_sub(out.len()) / 2);
-            for byte in &rest[..count] {
-                write!(out, "{byte:02x}").expect("writing to a string succeeds");
-            }
-            if count < rest.len() && out.len() <= LIMIT {
-                out.push_str("\n… (truncated)");
-                return out;
-            }
-        }
-    }
-    if out.len() > LIMIT {
-        let mut end = LIMIT;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
-        out.push_str("\n… (truncated)");
-    }
-    out
+    /// The body was streamed or could not be decoded, so rules saw only part of it.
+    pub partial: bool,
 }
 
 #[cfg(test)]
@@ -507,15 +503,6 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
             .collect()
-    }
-
-    #[test]
-    fn binary_preview_preserves_bytes_and_redacts_headers() {
-        let preview = redacted_preview(b"POST / HTTP/1.1\r\nCookie: synthetic\r\n\r\n\x00A\xff");
-        assert_eq!(
-            preview,
-            "\n[binary body: hex]\nPOST / HTTP/1.1\nCookie: [redacted]\n\n0041ff"
-        );
     }
 
     #[test]
@@ -618,6 +605,25 @@ mod tests {
             forward_chunks(&mut b"ping\r\n0\r\n\r\n".as_slice(), &mut out, Some(4)).unwrap();
         assert_eq!(out, b"4\r\nping\r\n0\r\n\r\n");
         assert_eq!(written, out.len() as u64);
+    }
+
+    #[test]
+    fn oversized_chunk_sizes_and_duplicate_encodings_are_rejected() {
+        for bad in [
+            "4\r\nping\r\nffffffffffffffff\r\n",
+            "+4\r\nping\r\n0\r\n\r\n",
+            "ffffffffffffffff\r\n",
+        ] {
+            let input = format!(
+                "POST / HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n{bad}"
+            );
+            // Must fail or stream, never panic or allocate the claimed size.
+            let _ = request(&mut input.as_bytes(), "example.org", 443);
+        }
+        let input = "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\n\r\n";
+        assert!(request(&mut input.as_bytes(), "example.org", 443).is_err());
+        let mut out = Vec::new();
+        assert!(forward_chunks(&mut b"".as_slice(), &mut out, Some(u64::MAX)).is_err());
     }
 
     #[test]

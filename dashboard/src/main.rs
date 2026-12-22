@@ -250,13 +250,7 @@ impl eframe::App for Dashboard {
                 let activity = self.labels.activity;
                 let language = &mut self.language;
                 let korean = self.korean;
-                let text = |english: &'static str, korean_text: &'static str| {
-                    if korean {
-                        korean_text
-                    } else {
-                        english
-                    }
-                };
+                let text = |english: &'static str| ui::i18n::translate(korean, english);
                 let unlocked = vault.is_unlocked();
                 let icon = |open: &'static str| {
                     if unlocked {
@@ -290,25 +284,25 @@ impl eframe::App for Dashboard {
                                 TabItem {
                                     value: Page::Vault(vault::Tab::Connections),
                                     icon: icon(icons::GLOBE),
-                                    label: text("Connections", "연결"),
+                                    label: text("Connections"),
                                     status: None,
                                 },
                                 TabItem {
                                     value: Page::Vault(vault::Tab::Charts),
                                     icon: icon(icons::CHART_BAR),
-                                    label: text("Charts", "차트"),
+                                    label: text("Charts"),
                                     status: None,
                                 },
                                 TabItem {
                                     value: Page::Vault(vault::Tab::Inspection),
                                     icon: icon(icons::SHIELD_CHECK),
-                                    label: text("HTTPS Inspection", "HTTPS 검사"),
+                                    label: text("HTTPS Inspection"),
                                     status: inspection,
                                 },
                                 TabItem {
                                     value: Page::Vault(vault::Tab::Lists),
                                     icon: icon(icons::LIST_BULLETS),
-                                    label: text("Lists and Rules", "목록과 규칙"),
+                                    label: text("Lists and Rules"),
                                     status: None,
                                 },
                             ],

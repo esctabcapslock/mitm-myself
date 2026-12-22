@@ -45,45 +45,35 @@ pub fn menu(
     extra: &mut dyn FnMut(&mut egui::Ui),
 ) -> bool {
     let korean = language.korean();
-    let text = |english: &'static str, korean_text: &'static str| {
-        if korean {
-            korean_text
-        } else {
-            english
-        }
-    };
+    let text = |english: &'static str| super::i18n::translate(korean, english);
     #[cfg(target_os = "macos")]
-    let title = format!(
-        "{} {}",
-        egui_phosphor::regular::GEAR,
-        text("Settings", "설정")
-    );
+    let title = format!("{} {}", egui_phosphor::regular::GEAR, text("Settings"));
     #[cfg(not(target_os = "macos"))]
-    let title = text("Settings", "설정").to_owned();
+    let title = text("Settings").to_owned();
     let muted = theme::palette(ui).muted;
     let mut changed = false;
     ui.menu_button(title, |ui| {
         ui.set_min_width(260.0);
-        ui.label(RichText::new(text("Theme", "테마")).small().color(muted));
+        ui.label(RichText::new(text("Theme")).small().color(muted));
         let current = ui.ctx().options(|options| options.theme_preference);
         if let Some(choice) = components::segmented(
             ui,
             current,
             &[
-                (ThemePreference::System, text("System", "시스템")),
-                (ThemePreference::Light, text("Light", "라이트")),
-                (ThemePreference::Dark, text("Dark", "다크")),
+                (ThemePreference::System, text("System")),
+                (ThemePreference::Light, text("Light")),
+                (ThemePreference::Dark, text("Dark")),
             ],
         ) {
             theme::choose(ui.ctx(), choice);
         }
         ui.add_space(theme::GAP);
-        ui.label(RichText::new(text("Language", "언어")).small().color(muted));
+        ui.label(RichText::new(text("Language")).small().color(muted));
         if let Some(choice) = components::segmented(
             ui,
             *language,
             &[
-                (Language::System, text("System", "시스템")),
+                (Language::System, text("System")),
                 (Language::English, "English"),
                 (Language::Korean, "한국어"),
             ],

@@ -96,12 +96,7 @@ impl Preview {
         self.request.is_empty()
     }
 
-    pub fn show(
-        &self,
-        ui: &mut egui::Ui,
-        id: u64,
-        text: impl Fn(&'static str, &'static str) -> &'static str,
-    ) {
+    pub fn show(&self, ui: &mut egui::Ui, id: u64, text: impl Fn(&'static str) -> &'static str) {
         let colors = theme::palette(ui);
         let view_id = ui.scope_id().with(("request-preview", id));
         let bytes = self.binary.as_deref().unwrap_or_else(|| {
@@ -116,11 +111,11 @@ impl Preview {
         let mut mode = ui
             .data(|data| data.get_temp::<Mode>(view_id))
             .unwrap_or(default);
-        let mut modes = vec![(Mode::Raw, text("Raw", "원문"))];
+        let mut modes = vec![(Mode::Raw, text("Raw"))];
         if self.formatted.is_some() {
-            modes.push((Mode::Formatted, text("Formatted", "정리")));
+            modes.push((Mode::Formatted, text("Formatted")));
         } else if !bytes.is_empty() && self.binary.is_none() {
-            modes.push((Mode::Wrapped, text("Wrap body", "본문 줄바꿈")));
+            modes.push((Mode::Wrapped, text("Wrap body")));
         }
         if !bytes.is_empty() {
             modes.push((Mode::Hex, "Hex"));
@@ -130,17 +125,17 @@ impl Preview {
                 mode = selected;
             }
             if let Some(formatted) = &self.formatted {
-                ui.menu_button(text("Copy", "복사"), |ui| {
-                    if ui.button(text("Full request", "전체 요청")).clicked() {
+                ui.menu_button(text("Copy"), |ui| {
+                    if ui.button(text("Full request")).clicked() {
                         ui.ctx().copy_text(self.request.clone());
                         ui.close();
                     }
-                    if ui.button(text("Formatted body", "정리된 본문")).clicked() {
+                    if ui.button(text("Formatted body")).clicked() {
                         ui.ctx().copy_text(formatted.clone());
                         ui.close();
                     }
                 });
-            } else if ui.button(text("Copy request", "요청 복사")).clicked() {
+            } else if ui.button(text("Copy request")).clicked() {
                 ui.ctx().copy_text(self.request.clone());
             }
         });
@@ -182,7 +177,7 @@ impl Preview {
                     });
             });
         if self.truncated && mode == Mode::Hex {
-            ui.label(text("Preview truncated.", "미리보기가 잘렸습니다."));
+            ui.label(text("Preview truncated."));
         }
     }
 

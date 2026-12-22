@@ -16,7 +16,14 @@ final class Proxy: @unchecked Sendable {
         private let log = Logger(subsystem: "org.mitmmyself", category: "connection-diagnostics")
     #endif
 
-    init(settings: Settings, control: ControlServer, user: uid_t, destinationOverride: sockaddr_storage?) {
+    /// Signing identifier of the vault service, whose upstream legs are not separate connections.
+    static let vaultIdentifier = "org.mitmmyself.Vault"
+    private let vaultRequirement: String?
+
+    init(settings: Settings, control: ControlServer, user: uid_t, destinationOverride: sockaddr_storage?,
+         vaultRequirement: String? = nil)
+    {
+        self.vaultRequirement = vaultRequirement
         self.settings = settings
         self.control = control
         self.user = user
@@ -72,6 +79,18 @@ final class Proxy: @unchecked Sendable {
         close(fd)
     }
 
+    /// The app's identifier and whether the process really is the vault service. A signing identifier
+    /// alone proves nothing, so the vault is recognized only by its pinned code requirement. A process
+    /// that merely claims the identifier is shown as unverified.
+    private func identify(pid: pid_t) -> (app: String, isVault: Bool) {
+        let app = appIdentifier(pid: pid)
+        guard app == Self.vaultIdentifier else { return (app, false) }
+        if let vaultRequirement, processSatisfies(pid: pid, requirement: vaultRequirement) {
+            return (app, true)
+        }
+        return ("Unverified: \(app)", false)
+    }
+
     /// Takes a flow from the tunnel. Returns false if too many connections are in progress.
     func submit(_ client: Int32, source: sockaddr_storage, destination: sockaddr_storage) -> Bool {
         guard limit.wait(timeout: .now()) == .success else {
@@ -90,30 +109,39 @@ final class Proxy: @unchecked Sendable {
     private func handle(_ client: Int32, peer: sockaddr_storage, known: sockaddr_storage? = nil) {
         var enabled: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
-        var found: ClientSocket?
-        if let local = endpoint(of: peer) {
-            for _ in 0 ..< 10 where found == nil {
-                found = findClientSocket(local: local)
-                if found == nil {
-                    usleep(20000)
-                }
-            }
-        }
+        let found = findOwner(of: peer)
         guard let destination = destinationOverride ?? known ?? found?.remote else {
             #if CONNECTION_DIAGNOSTICS
                 log.error("TCP flow reset: original destination unavailable")
             #endif
             return reset(client)
         }
-
+        // Other users' flows are not ours to inspect or report.
         if let found, found.uid != user {
             return passThrough(client, to: destination)
         }
-        let app = found.map { appIdentifier(pid: $0.pid) } ?? unknownAppIdentifier
+        let (app, isVault) = found.map { identify(pid: $0.pid) } ?? (unknownAppIdentifier, false)
         // The vault's own upstream leg of an inspected exchange is not a separate connection.
-        if app == "org.mitmmyself.Vault" {
+        if isVault {
             return passThrough(client, to: destination)
         }
+        route(client, destination: destination, owner: found, app: app)
+    }
+
+    /// Finds the socket that opened a redirected connection. The table can lag behind the redirect.
+    private func findOwner(of peer: sockaddr_storage) -> ClientSocket? {
+        guard let local = endpoint(of: peer) else { return nil }
+        for _ in 0 ..< 10 {
+            if let found = findClientSocket(local: local) {
+                return found
+            }
+            usleep(20000)
+        }
+        return nil
+    }
+
+    /// Blocks the flow, hands it to the vault for inspection, or relays it untouched.
+    private func route(_ client: Int32, destination: sockaddr_storage, owner found: ClientSocket?, app: String) {
         let process = flowProcess(found, identifier: app)
         let serverName = peekServerName(client)
         let host: String = if case let .found(name) = serverName {
@@ -149,19 +177,19 @@ final class Proxy: @unchecked Sendable {
         guard let client = findClientSocket(local: datagram.source, udpRemote: datagram.destination), client.uid == user else {
             return .forward(nil)
         }
-        let app = appIdentifier(pid: client.pid)
+        let (app, isVault) = identify(pid: client.pid)
         let process = flowProcess(client, identifier: app)
         let destination = datagram.destination
         let ip = numericHost(storage(destination, v6: datagram.isIPv6))
-        if settings.isBlocked(host) || settings.isBlockedAddress(ip), app != "org.mitmmyself.Vault" {
+        if settings.isBlocked(host) || settings.isBlockedAddress(ip), !isVault {
             let event = FlowEvent(app: app, host: host, ip: ip, action: "blocked", process: process, tls: true, transport: "UDP", port: destination.port)
             _ = control.publish(event)
             return .block
         }
-        if app != "org.mitmmyself.Vault", Self.isDNSName(host), !ip.isEmpty, settings.isInspected(app, pid: client.pid) {
+        if !isVault, Self.isDNSName(host), !ip.isEmpty, settings.isInspected(app, pid: client.pid) {
             return .inspect(FlowEvent(app: app, host: host, ip: ip, action: "relay", process: process, tls: true, transport: "UDP", port: destination.port))
         }
-        if app != "org.mitmmyself.Vault" {
+        if !isVault {
             let event = FlowEvent(app: reportedAppIdentifier(app, pid: client.pid), host: host, ip: ip, action: "passed", process: process, tls: true, transport: "UDP", port: destination.port)
             _ = control.publish(event)
             return .forward(event)
@@ -220,7 +248,9 @@ final class Proxy: @unchecked Sendable {
         var upload = RelayDirection()
         var download = RelayDirection()
         let announce = detailAnnouncer(report)
-        var firstReply = true
+        var hello: [UInt8] = []
+        var helloReads = 0
+        var helloPending = announce != nil
         var lastReport = DispatchTime.now().uptimeNanoseconds
         while !upload.finished || !download.finished {
             var descriptors = [
@@ -241,10 +271,15 @@ final class Proxy: @unchecked Sendable {
                 guard upload.move(from: client, to: origin, input: descriptors[0].revents, output: descriptors[1].revents),
                       download.move(from: origin, to: client, input: descriptors[1].revents, output: descriptors[0].revents)
                 else { break }
-                if firstReply, download.end > 0 {
-                    firstReply = false
-                    if let announce, let detail = ServerHello.describe(Array(download.buffer.prefix(download.end))) {
+                // The server's first record can arrive in pieces, so collect a few before giving up.
+                if helloPending, download.reads != helloReads {
+                    helloReads = download.reads
+                    hello += download.buffer.prefix(download.end)
+                    if let announce, let detail = ServerHello.describe(hello) {
                         announce(detail)
+                        helloPending = false
+                    } else if hello.count >= 4096 {
+                        helloPending = false
                     }
                 }
             }
@@ -265,6 +300,8 @@ final class Proxy: @unchecked Sendable {
         var end = 0
         var finished = false
         var bytes: UInt64 = 0
+        /// How many reads have filled the buffer.
+        var reads = 0
 
         var readEvent: Int16 {
             !finished && offset == end ? Int16(POLLIN) : 0
@@ -285,6 +322,7 @@ final class Proxy: @unchecked Sendable {
                 } else if count > 0 {
                     offset = 0
                     end = count
+                    reads += 1
                 } else if errno != EAGAIN, errno != EINTR {
                     return false
                 }

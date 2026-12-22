@@ -163,6 +163,18 @@ func appIdentifier(pid: pid_t) -> String {
     return identifier
 }
 
+/// Whether the process's code satisfies a code signing requirement.
+func processSatisfies(pid: pid_t, requirement: String) -> Bool {
+    var code: SecCode?
+    var requirementRef: SecRequirement?
+    let attributes = [kSecGuestAttributePid: pid] as CFDictionary
+    guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code,
+          SecRequirementCreateWithString(requirement as CFString, [], &requirementRef) == errSecSuccess,
+          let requirementRef
+    else { return false }
+    return SecCodeCheckValidity(code, [], requirementRef) == errSecSuccess
+}
+
 /// Captures process data while the socket owner is still known.
 func flowProcess(_ client: ClientSocket?, identifier: String) -> String? {
     var data: [String: String] = [:]

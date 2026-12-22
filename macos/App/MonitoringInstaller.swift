@@ -16,6 +16,7 @@ enum MonitoringInstaller {
 
     struct Installation: Equatable {
         let requirement: String
+        let vaultRequirement: String?
         let build: Build
     }
 
@@ -28,15 +29,16 @@ enum MonitoringInstaller {
     static var installation: Installation? {
         guard let data = FileManager.default.contents(atPath: job),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let args = plist["ProgramArguments"] as? [String], args.count == 7,
+              let args = plist["ProgramArguments"] as? [String], args.count == 7 || args.count == 9,
               args[5] == "--client-requirement"
         else { return nil }
+        let vaultRequirement = args.count == 9 && args[7] == "--vault-requirement" ? args[8] : nil
         let environment = plist["EnvironmentVariables"] as? [String: String]
         let attributes = try? FileManager.default.attributesOfItem(atPath: job)
         let build = Build(version: environment?["MITMMYSELF_HELPER_VERSION"],
                           identifier: environment?["MITMMYSELF_HELPER_BUILD_ID"],
                           date: attributes?[.modificationDate] as? Date)
-        return Installation(requirement: args[6], build: build)
+        return Installation(requirement: args[6], vaultRequirement: vaultRequirement, build: build)
     }
 
     static func dashboardRequirement() -> String? {
@@ -78,6 +80,12 @@ enum MonitoringInstaller {
         }
     }
 
+    /// The pinned requirement of the vault service, from the app's Info.plist.
+    static var vaultRequirement: String? {
+        (Bundle.main.object(forInfoDictionaryKey: "VaultServiceRequirement") as? String)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+
     static func install(requirement: String) -> Bool {
         guard let source = Bundle.main.url(forResource: "mitm-myself-helper", withExtension: nil),
               let binary = try? Data(contentsOf: source)
@@ -86,7 +94,8 @@ enum MonitoringInstaller {
         let build = bundledBuild
         let plist: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [tool, "--managed", "--utun", "--user", user, "--client-requirement", requirement],
+            "ProgramArguments": [tool, "--managed", "--utun", "--user", user, "--client-requirement", requirement]
+                + (vaultRequirement.map { ["--vault-requirement", $0] } ?? []),
             "EnvironmentVariables": [
                 "MITMMYSELF_HELPER_VERSION": build.version ?? "",
                 "MITMMYSELF_HELPER_BUILD_ID": build.identifier ?? "",
