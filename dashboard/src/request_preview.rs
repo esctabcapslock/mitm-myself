@@ -11,7 +11,6 @@ enum Mode {
     #[default]
     Raw,
     Formatted,
-    Wrapped,
     Hex,
 }
 
@@ -58,11 +57,20 @@ impl Preview {
                     .to_ascii_lowercase()
             });
         let mime = mime.as_deref().unwrap_or("");
-        let is_json = matches!(mime, "application/json" | "text/json") || mime.ends_with("+json");
-        let formatted = if encoded.is_some() || truncated || body.trim().is_empty() {
+        let complete = body.strip_suffix(TRUNCATED).unwrap_or(body);
+        let typed_json =
+            matches!(mime, "application/json" | "text/json") || mime.ends_with("+json");
+        // Untyped bodies count as JSON only when they parse.
+        let is_json = typed_json
+            || (complete.trim_start().starts_with(['{', '['])
+                && serde_json::from_str::<Box<serde_json::value::RawValue>>(complete).is_ok());
+        let formatted = if encoded.is_some() || complete.trim().is_empty() {
             None
         } else if is_json {
-            format_json(body)
+            // A truncated preview cannot parse, so it is indented as far as it goes.
+            format_json(complete, truncated)
+        } else if truncated {
+            None
         } else {
             format_source(mime, body)
         };
@@ -143,6 +151,8 @@ impl Preview {
         });
         let default = if self.binary.is_some() {
             Mode::Hex
+        } else if self.formatted.is_some() {
+            Mode::Formatted
         } else {
             Mode::Raw
         };
@@ -150,20 +160,29 @@ impl Preview {
         let mut modes = vec![(Mode::Raw, text("Raw"))];
         if self.formatted.is_some() {
             modes.push((Mode::Formatted, text("Formatted")));
-        } else if !bytes.is_empty() && self.binary.is_none() {
-            modes.push((Mode::Wrapped, text("Wrap body")));
         }
         if !bytes.is_empty() {
             modes.push((Mode::Hex, "Hex"));
         }
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if let Some(selected) = components::segmented(ui, mode, &modes) {
                 mode = selected;
                 state.current = 0;
                 state.reveal = true;
             }
+            if mode != Mode::Hex {
+                let mut wrap = !state.no_wrap;
+                if ui
+                    .checkbox(&mut wrap, egui::RichText::new(text("Wrap lines")).small())
+                    .changed()
+                {
+                    state.no_wrap = !wrap;
+                }
+            }
+            ui.add_space(6.0);
             if let Some(formatted) = &self.formatted {
-                ui.menu_button(text("Copy"), |ui| {
+                ui.menu_button(egui::RichText::new(icons::COPY).size(14.0), |ui| {
                     if ui.button(text("Full request")).clicked() {
                         ui.ctx().copy_text(self.request.clone());
                         ui.close();
@@ -172,12 +191,13 @@ impl Preview {
                         ui.ctx().copy_text(formatted.clone());
                         ui.close();
                     }
-                });
-            } else if ui.button(text("Copy request")).clicked() {
+                })
+                .response
+                .on_hover_text(text("Copy"));
+            } else if components::small_icon_button(ui, true, icons::COPY, text("Copy request")) {
                 ui.ctx().copy_text(self.request.clone());
             }
-            ui.separator();
-            if components::icon_button(
+            if components::small_icon_button(
                 ui,
                 state.zoom > ZOOM_MIN,
                 icons::MINUS,
@@ -185,12 +205,21 @@ impl Preview {
             ) {
                 state.zoom -= 1;
             }
-            if components::icon_button(ui, state.zoom < ZOOM_MAX, icons::PLUS, text("Larger text"))
-            {
+            if components::small_icon_button(
+                ui,
+                state.zoom < ZOOM_MAX,
+                icons::PLUS,
+                text("Larger text"),
+            ) {
                 state.zoom += 1;
             }
             if !large
-                && components::icon_button(ui, true, icons::ARROWS_OUT, text("Open large view"))
+                && components::small_icon_button(
+                    ui,
+                    true,
+                    icons::ARROWS_OUT,
+                    text("Open large view"),
+                )
             {
                 state.large = true;
             }
@@ -200,15 +229,15 @@ impl Preview {
         let content: &str = match (mode, &self.formatted) {
             (Mode::Formatted, Some(formatted)) => formatted,
             (Mode::Hex, _) => self.hex.get_or_init(|| hex_dump(bytes)),
-            (Mode::Wrapped, _) => &self.request[self.body_start..],
             _ => &self.request,
         };
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(egui::RichText::new(icons::MAGNIFYING_GLASS).color(colors.muted));
             let field = ui.add(
                 egui::TextEdit::singleline(&mut state.query)
                     .hint_text(text("Find"))
-                    .desired_width(220.0),
+                    .desired_width((ui.available_width() - 150.0).clamp(120.0, 280.0)),
             );
             if field.changed() {
                 state.current = 0;
@@ -229,14 +258,15 @@ impl Preview {
                 step(state, !ui.input(|input| input.modifiers.shift));
                 field.request_focus();
             }
-            if components::icon_button(ui, count > 0, icons::CARET_UP, text("Previous match")) {
+            if components::small_icon_button(ui, count > 0, icons::CARET_UP, text("Previous match"))
+            {
                 step(state, false);
             }
-            if components::icon_button(ui, count > 0, icons::CARET_DOWN, text("Next match")) {
+            if components::small_icon_button(ui, count > 0, icons::CARET_DOWN, text("Next match")) {
                 step(state, true);
             }
             // Fixed width, so the row does not shift as the count changes.
-            ui.allocate_ui(egui::vec2(96.0, ui.spacing().interact_size.y), |ui| {
+            ui.allocate_ui(egui::vec2(72.0, ui.spacing().interact_size.y), |ui| {
                 let status = match count {
                     _ if state.query.is_empty() => String::new(),
                     0 => text("No matches").to_owned(),
@@ -249,10 +279,21 @@ impl Preview {
         state.current = state.current.min(matches.len().saturating_sub(1));
 
         ui.add_space(4.0);
-        let wrap = mode == Mode::Wrapped;
-        // Hex rows carry their own offsets, and wrapped lines would not line up with numbers.
-        let gutter = !wrap && mode != Mode::Hex;
+        let wrap = !state.no_wrap && mode != Mode::Hex;
         let font = egui::FontId::monospace(13.0 * (1.0 + f32::from(state.zoom) * 0.125));
+        // Hex rows carry their own offsets.
+        let gutter = if mode == Mode::Hex {
+            0.0
+        } else {
+            let digits = content.split('\n').count().to_string().len() as f32;
+            let digit = ui.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap("0".to_owned(), font.clone(), colors.muted)
+                    .size()
+                    .x
+            });
+            (digits * digit + 14.0).min(127.0)
+        };
         let segments: &[(std::ops::Range<usize>, Token)] = if mode == Mode::Formatted {
             &self.segments
         } else {
@@ -262,7 +303,7 @@ impl Preview {
             .fill(colors.bg)
             .stroke(egui::Stroke::new(1.0, colors.border))
             .corner_radius(theme::RADIUS_SMALL)
-            .inner_margin(8)
+            .inner_margin(egui::Margin::symmetric(4, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::new([!wrap, true])
@@ -271,69 +312,93 @@ impl Preview {
                     .max_height(max_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            if gutter {
-                                let lines = content.split('\n').count();
-                                let width = lines.to_string().len();
-                                let numbers = (1..=lines)
-                                    .map(|line| format!("{line:>width$}"))
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(numbers)
-                                            .font(font.clone())
-                                            .color(colors.muted),
-                                    )
-                                    .selectable(false),
+                        let current = state.current;
+                        let mut layouter =
+                            |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                                let mut job = highlight(
+                                    ui,
+                                    buffer.as_str(),
+                                    segments,
+                                    &matches,
+                                    current,
+                                    &font,
                                 );
+                                job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
+                                ui.fonts_mut(|fonts| fonts.layout_job(job))
+                            };
+                        let mut readonly = content;
+                        let output = egui::TextEdit::multiline(&mut readonly)
+                            .code_editor()
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin {
+                                left: gutter as i8,
+                                right: 4,
+                                ..egui::Margin::ZERO
+                            })
+                            .desired_rows(1)
+                            .desired_width(if wrap {
+                                ui.available_width()
+                            } else {
+                                f32::INFINITY
+                            })
+                            .layouter(&mut layouter)
+                            .show(ui);
+                        if gutter > 0.0 {
+                            paint_line_numbers(ui, &output, &font, colors.muted);
+                        }
+                        if std::mem::take(&mut state.reveal) {
+                            if let Some(found) = matches.get(state.current) {
+                                let cursor = egui::text::CCursor::new(
+                                    content[..found.start].chars().count(),
+                                );
+                                let rect = output
+                                    .galley
+                                    .pos_from_cursor(cursor)
+                                    .translate(output.galley_pos.to_vec2());
+                                ui.scroll_to_rect(rect.expand(24.0), Some(egui::Align::Center));
                             }
-                            let current = state.current;
-                            let mut layouter =
-                                |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-                                    let mut job = highlight(
-                                        ui,
-                                        buffer.as_str(),
-                                        segments,
-                                        &matches,
-                                        current,
-                                        &font,
-                                    );
-                                    job.wrap.max_width =
-                                        if wrap { wrap_width } else { f32::INFINITY };
-                                    ui.fonts_mut(|fonts| fonts.layout_job(job))
-                                };
-                            let mut readonly = content;
-                            let output = egui::TextEdit::multiline(&mut readonly)
-                                .code_editor()
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Margin::ZERO)
-                                .desired_rows(1)
-                                .desired_width(if wrap {
-                                    ui.available_width()
-                                } else {
-                                    f32::INFINITY
-                                })
-                                .layouter(&mut layouter)
-                                .show(ui);
-                            if std::mem::take(&mut state.reveal) {
-                                if let Some(found) = matches.get(state.current) {
-                                    let cursor = egui::text::CCursor::new(
-                                        content[..found.start].chars().count(),
-                                    );
-                                    let rect = output
-                                        .galley
-                                        .pos_from_cursor(cursor)
-                                        .translate(output.galley_pos.to_vec2());
-                                    ui.scroll_to_rect(rect.expand(24.0), Some(egui::Align::Center));
-                                }
-                            }
-                        });
+                        }
                     });
             });
-        if self.truncated && mode == Mode::Hex {
-            ui.label(text("Preview truncated."));
+        if self.truncated {
+            ui.label(
+                egui::RichText::new(if mode == Mode::Formatted {
+                    text("Formatted from a truncated preview. The end is missing.")
+                } else {
+                    text("Preview truncated.")
+                })
+                .small()
+                .color(colors.muted),
+            );
+        }
+    }
+}
+
+/// Numbers each source line in the left margin. Wrapped continuation rows get no number.
+fn paint_line_numbers(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    font: &egui::FontId,
+    color: egui::Color32,
+) {
+    let painter = ui.painter();
+    let clip = ui.clip_rect();
+    let mut line = 1usize;
+    let mut starts_line = true;
+    for row in &output.galley.rows {
+        let top = output.galley_pos.y + row.pos.y;
+        if starts_line && top <= clip.bottom() && top + row.row.size.y >= clip.top() {
+            painter.text(
+                egui::pos2(output.galley_pos.x - 8.0, top),
+                egui::Align2::RIGHT_TOP,
+                line.to_string(),
+                font.clone(),
+                color,
+            );
+        }
+        starts_line = row.ends_with_newline;
+        if starts_line {
+            line += 1;
         }
     }
 }
@@ -351,6 +416,8 @@ struct ViewState {
     current: usize,
     /// Text size steps of 12.5% from the default.
     zoom: i8,
+    /// Long lines run past the edge instead of wrapping.
+    no_wrap: bool,
     large: bool,
     /// Scroll the current match into view on the next frame.
     reveal: bool,
@@ -548,9 +615,12 @@ fn json_tokens(json: &str) -> Vec<(std::ops::Range<usize>, Token)> {
     tokens
 }
 
-fn format_json(body: &str) -> Option<String> {
-    // Validate nesting while keeping the original key order, duplicate keys and number spelling.
-    serde_json::from_str::<Box<serde_json::value::RawValue>>(body).ok()?;
+/// Indents JSON, keeping key order, duplicate keys and number spelling. Unless `partial`, the
+/// body must be valid; a partial one is indented as far as it goes.
+fn format_json(body: &str, partial: bool) -> Option<String> {
+    if !partial {
+        serde_json::from_str::<Box<serde_json::value::RawValue>>(body).ok()?;
+    }
     let tokens = json_tokens(body);
     let mut out = String::new();
     let mut depth = 0usize;
@@ -558,7 +628,11 @@ fn format_json(body: &str) -> Option<String> {
     for (range, _) in &tokens {
         let token = &body[range.clone()];
         if matches!(token, "}" | "]") {
-            depth = depth.checked_sub(1)?;
+            depth = if partial {
+                depth.saturating_sub(1)
+            } else {
+                depth.checked_sub(1)?
+            };
         }
         if (matches!(previous, "{" | "[" | ",") || matches!(token, "}" | "]"))
             && !matches!((previous, token), ("{", "}") | ("[", "]"))
@@ -603,7 +677,12 @@ mod tests {
                 "  \"a\": [\n    true,\n    null,\n    {}\n  ]\n}"
             ))
         );
-        assert!(format_json("{\"a\":").is_none());
+        assert!(format_json("{\"a\":", false).is_none());
+        // A truncated preview is still indented.
+        assert_eq!(
+            format_json("{\"a\":[1,{\"b\":\"cut", true).as_deref(),
+            Some("{\n  \"a\": [\n    1,\n    {\n      \"b\": \"cut")
+        );
     }
 
     #[test]

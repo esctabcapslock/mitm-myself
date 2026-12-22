@@ -393,6 +393,19 @@ pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, label: &str) ->
         .clicked()
 }
 
+/// Compact icon button for toolbars, labeled on hover and for assistive technology.
+pub fn small_icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, label: &str) -> bool {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(icon).size(14.0)).min_size(Vec2::splat(26.0)),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response
+        .on_hover_text(label)
+        .on_disabled_hover_text(label)
+        .clicked()
+}
+
 /// Two columns when there is room, stacked otherwise.
 #[cfg(target_os = "macos")]
 pub fn two_columns(
