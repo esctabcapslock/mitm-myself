@@ -1,8 +1,6 @@
 //! HTTP/2 from the app, inspected stream by stream and relayed to the origin over HTTP/2 or
 //! HTTP/1.1, whichever the origin negotiates.
 use crate::{
-    certificate::Identity,
-    http3::initial::{length_prefixed, take},
     https::Transfer,
     request::{decode_body, Budget, MAX_BODY},
 };
@@ -28,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio_rustls::{client::TlsStream, TlsAcceptor, TlsConnector};
+use tokio_rustls::{client::TlsStream, TlsConnector};
 
 const H2: &[u8] = b"h2";
 const HTTP_1_1: &[u8] = b"http/1.1";
@@ -42,71 +40,6 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
 /// do not hold relay threads.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 const IDLE_CHECK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
-
-/// What the app's ClientHello asks for, read without consuming it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Hello {
-    /// ALPN lists h2.
-    pub h2: bool,
-    /// An ECH extension is present, real or GREASE.
-    pub ech: bool,
-}
-
-/// Peeks at the first TLS record for the app's ALPN list and ECH extension.
-pub(crate) fn peek_hello(client: &TcpStream) -> io::Result<Hello> {
-    const RECORD: usize = 5 + 16_384;
-    let mut buffer = vec![0; RECORD];
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    loop {
-        let read = client.peek(&mut buffer)?;
-        if read == 0 || buffer[0] != 22 {
-            return Ok(Hello::default());
-        }
-        if read >= 5 {
-            let length = usize::from(u16::from_be_bytes([buffer[3], buffer[4]]));
-            if 5 + length > RECORD {
-                return Ok(Hello::default());
-            }
-            if read >= 5 + length {
-                return Ok(hello_features(&buffer[5..5 + length]).unwrap_or_default());
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        // Peek returns at once while part of the record is buffered.
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Parses a ClientHello in one handshake record.
-fn hello_features(mut record: &[u8]) -> Option<Hello> {
-    const ALPN: [u8; 2] = [0, 16];
-    const ECH: [u8; 2] = [0xfe, 0x0d];
-    if take(&mut record, 1)? != [1] {
-        return None;
-    }
-    let mut hello = length_prefixed(&mut record, 3)?;
-    take(&mut hello, 34)?;
-    length_prefixed(&mut hello, 1)?;
-    length_prefixed(&mut hello, 2)?;
-    length_prefixed(&mut hello, 1)?;
-    let mut extensions = length_prefixed(&mut hello, 2)?;
-    let mut found = Hello::default();
-    while !extensions.is_empty() {
-        let kind = take(&mut extensions, 2)?;
-        let mut payload = length_prefixed(&mut extensions, 2)?;
-        if kind == ECH {
-            found.ech = true;
-        } else if kind == ALPN {
-            let mut protocols = length_prefixed(&mut payload, 2)?;
-            while !protocols.is_empty() {
-                found.h2 |= length_prefixed(&mut protocols, 1)? == H2;
-            }
-        }
-    }
-    Some(found)
-}
 
 /// One stream's request, waiting for the inspector.
 struct Job {
@@ -155,23 +88,20 @@ impl Drop for Active {
     }
 }
 
-/// Relays one HTTP/2 connection. `inspect` sees each request as HTTP/1.1-style text and may
-/// return a replacement body; an error refuses that stream only.
+/// Relays one HTTP/2 connection whose app session already negotiated h2. `inspect` sees each
+/// request as HTTP/1.1-style text and may return a replacement body; an error refuses that
+/// stream only.
 pub(crate) fn relay(
-    client: TcpStream,
+    downstream: crate::tls::TlsStream,
     origin: TcpStream,
     host: &str,
     port: u16,
-    identity: &Identity,
     ca_bundle: Option<&CStr>,
     mut inspect: impl FnMut(&[u8], bool) -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<Transfer> {
     let bundle = ca_bundle.ok_or_else(|| io::Error::other("No origin trust roots"))?;
     let roots = crate::http3::load_roots(OsStr::from_bytes(bundle.to_bytes()).as_ref())
         .map_err(io::Error::other)?;
-    let acceptor = TlsAcceptor::from(Arc::new(
-        crate::http3::tls_server_config(identity, &[H2, HTTP_1_1]).map_err(io::Error::other)?,
-    ));
     let name = ServerName::try_from(host.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid origin name"))?;
     let authority = if port == 443 {
@@ -185,28 +115,15 @@ pub(crate) fn relay(
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
         let peer = origin.peer_addr()?;
-        for socket in [&client, &origin] {
-            socket.set_nonblocking(true)?;
-        }
-        let (client, origin) = (
-            tokio::net::TcpStream::from_std(client)?,
-            tokio::net::TcpStream::from_std(origin)?,
-        );
+        origin.set_nonblocking(true)?;
+        let origin = tokio::net::TcpStream::from_std(origin)?;
+        let downstream = downstream.into_async()?;
         let (upstream, tls) = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             Upstream::connect(origin, peer, name, roots),
         )
         .await?
         .map_err(stage("server TLS"))?;
-        let downstream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(client))
-            .await?
-            .map_err(stage("app TLS (certificate not accepted?)"))?;
-        if downstream.get_ref().1.alpn_protocol() != Some(H2) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "app TLS: h2 not negotiated",
-            ));
-        }
 
         let (jobs, mut pending) = mpsc::channel::<Job>(1);
         let totals = Rc::new(Totals::default());
@@ -231,8 +148,12 @@ pub(crate) fn relay(
         loop {
             tokio::select! {
                 result = &mut connection => {
-                    result.map_err(|error| stage("relaying HTTP/2")(described(&error)))?;
-                    break;
+                    match result {
+                        Err(error) if !app_went_away(&error) => {
+                            return Err(stage("relaying HTTP/2")(described(&error)));
+                        }
+                        _ => break,
+                    }
                 }
                 Some(job) = pending.recv() => {
                     let _ = job.reply.send(inspect(&job.view, job.partial));
@@ -260,6 +181,23 @@ pub(crate) fn relay(
     })
 }
 
+/// The app closed or reset its connection, which ends the relay rather than failing it.
+fn app_went_away(error: &hyper::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        if let Some(io) = current.downcast_ref::<io::Error>() {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            );
+        }
+        source = current.source();
+    }
+    false
+}
+
 /// hyper's own message is generic; its source says what went wrong.
 fn described(error: &hyper::Error) -> io::Error {
     match std::error::Error::source(error) {
@@ -274,7 +212,7 @@ fn stage(step: &'static str) -> impl Fn(io::Error) -> io::Error {
 
 /// Runs hyper's connection tasks on the current `LocalSet`.
 #[derive(Clone, Copy)]
-struct Local;
+pub(crate) struct Local;
 
 impl<F: Future + 'static> hyper::rt::Executor<F> for Local {
     fn execute(&self, future: F) {
@@ -780,7 +718,7 @@ impl Body for Counted {
 mod tests {
     use super::*;
     use crate::{
-        certificate::{generate_root, issue_server},
+        certificate::{generate_root, issue_server, Identity},
         tls::TlsStream as OpenSslStream,
         Engine,
     };
@@ -795,6 +733,7 @@ mod tests {
         },
         thread,
     };
+    use tokio_rustls::TlsAcceptor;
 
     /// What the origin received and what the client got back.
     struct Outcome {
@@ -1007,47 +946,6 @@ mod tests {
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Full::new(Bytes::from_static(body.as_bytes())))
             .unwrap()
-    }
-
-    #[test]
-    fn detects_h2_in_a_client_hello() {
-        // A minimal ClientHello offering "h2" then "http/1.1".
-        let alpn = b"\x00\x0c\x02h2\x08http/1.1";
-        let mut extensions = vec![0, 16, 0, alpn.len() as u8];
-        extensions.extend_from_slice(alpn);
-        let mut hello = vec![3, 3];
-        hello.extend_from_slice(&[0; 32]);
-        hello.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
-        hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
-        hello.extend_from_slice(&extensions);
-        let mut record = vec![1, 0];
-        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
-        record.extend_from_slice(&hello);
-        assert_eq!(
-            hello_features(&record),
-            Some(Hello {
-                h2: true,
-                ech: false
-            })
-        );
-        assert_eq!(hello_features(&record[..record.len() - 3]), None);
-        // The same hello with an ECH extension appended.
-        extensions.extend_from_slice(&[0xfe, 0x0d, 0, 1, 0]);
-        let mut hello = vec![3, 3];
-        hello.extend_from_slice(&[0; 32]);
-        hello.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
-        hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
-        hello.extend_from_slice(&extensions);
-        let mut record = vec![1, 0];
-        record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
-        record.extend_from_slice(&hello);
-        assert_eq!(
-            hello_features(&record),
-            Some(Hello {
-                h2: true,
-                ech: true
-            })
-        );
     }
 
     #[test]

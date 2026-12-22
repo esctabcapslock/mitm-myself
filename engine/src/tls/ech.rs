@@ -1,5 +1,6 @@
 //! Checks that OpenSSL accepts ECH under the proxy's own key, recovers the inner name, and
 //! hands a client holding a stale key fresh retry configs instead of failing open.
+use super::SSL_set_options;
 use super::{
     configure_origin_name, configure_origin_trust, origin_name, taken, Ech, EchKeys, Handle, Owned,
     TlsStream, ECH_RETRY_SENT, HTTP_1_1,
@@ -28,7 +29,6 @@ extern "C" {
     fn OSSL_ECHSTORE_read_echconfiglist(store: Handle, input: Handle) -> c_int;
     fn SSL_set1_echstore(tls: Handle, store: Handle) -> c_int;
     fn SSL_set1_ech_config_list(tls: Handle, list: *const u8, length: usize) -> c_int;
-    fn SSL_set_options(tls: Handle, options: u64) -> u64;
     fn SSL_ech_get1_status(
         tls: Handle,
         inner: *mut *mut std::ffi::c_char,
@@ -369,4 +369,116 @@ fn relay_inspects_ech_traffic_under_the_inner_name() {
     assert_eq!(inspected, request);
     let forwarded = String::from_utf8(origin.join().unwrap()).unwrap();
     assert!(forwarded.contains("Host: inner.example"), "{forwarded}");
+}
+
+/// An app that negotiates h2 inside ECH under the proxy's key.
+fn h2_request(address: SocketAddr, bundle: &CStr, list: &str) -> (u16, Vec<u8>) {
+    use http_body_util::{BodyExt, Empty};
+    let socket = TcpStream::connect(address).unwrap();
+    let stream = unsafe {
+        let context = TlsStream::context(TLS_client_method()).unwrap();
+        configure_origin_trust(&context, Some(bundle), b"\x02h2").unwrap();
+        let tls = Owned(SSL_new(context.0), SSL_free);
+        assert_eq!(SSL_set_fd(tls.0, socket.as_raw_fd()), 1);
+        configure_origin_name(tls.0, &origin_name("inner.example").unwrap()).unwrap();
+        let store = Owned(OSSL_ECHSTORE_new(ptr::null_mut(), ptr::null()), free_store);
+        let input = super::reading_bio(list.as_bytes()).unwrap();
+        assert_eq!(OSSL_ECHSTORE_read_echconfiglist(store.0, input.0), 1);
+        assert_eq!(SSL_set1_echstore(tls.0, store.0), 1);
+        assert_eq!(SSL_connect(tls.0), 1);
+        TlsStream {
+            tls,
+            _socket: socket,
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async move {
+        let io = hyper_util::rt::TokioIo::new(stream.into_async().unwrap());
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(crate::http2::Local, io)
+                .await
+                .unwrap();
+        tokio::task::spawn_local(connection);
+        let request = http::Request::get("https://inner.example/a")
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, body.to_vec())
+    })
+}
+
+#[test]
+fn ech_apps_keep_http2() {
+    use std::io::{Read, Write};
+    let fixture = Fixture::new("h2");
+    let pem = proxy_key();
+    let list = EchKeys::config_list(&pem).unwrap();
+    let (certificate, key) = (
+        fixture.root.certificate_der().unwrap(),
+        fixture.root.key_der().unwrap().0.clone(),
+    );
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_address = origin_listener.local_addr().unwrap();
+    let origin_leaf = issue_server("inner.example", &certificate, &key).unwrap();
+    thread::spawn(move || {
+        let (socket, _) = origin_listener.accept().unwrap();
+        let mut tls = TlsStream::accept(socket, &origin_leaf).unwrap();
+        let mut seen = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !seen.ends_with(b"\r\n\r\n") && tls.read(&mut byte).is_ok_and(|n| n > 0) {
+            seen.push(byte[0]);
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        // Held open until the relay closes it.
+        let _ = tls.read(&mut byte);
+    });
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy_listener.local_addr().unwrap();
+    let bundle = fixture.bundle.clone();
+    let proxy = thread::spawn(move || {
+        let (client, _) = proxy_listener.accept().unwrap();
+        let origin = TcpStream::connect(origin_address).unwrap();
+        let keys = EchKeys::from_pem(&pem).unwrap();
+        let mut issue = |name: &str| {
+            issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
+        };
+        let mut inspected = Vec::new();
+        let transfer = crate::https::relay(
+            client,
+            origin,
+            PUBLIC_NAME,
+            443,
+            crate::https::Server {
+                ech: Some(&keys),
+                issue: &mut issue,
+            },
+            Some(&bundle),
+            |request, _| {
+                inspected.extend_from_slice(request);
+                Ok(None)
+            },
+        )
+        .unwrap();
+        (transfer.protocol, transfer.host, transfer.ech, inspected)
+    });
+    let (status, body) = h2_request(proxy_address, &fixture.bundle, &list);
+    assert_eq!((status, body.as_slice()), (200, b"ok".as_slice()));
+    let (protocol, host, ech, inspected) = proxy.join().unwrap();
+    assert_eq!(protocol, "HTTP/2");
+    assert_eq!(host, "inner.example");
+    assert_eq!(
+        ech,
+        Ech::Accepted {
+            outer: PUBLIC_NAME.to_owned()
+        }
+    );
+    let inspected = String::from_utf8(inspected).unwrap();
+    assert!(inspected.starts_with("GET /a HTTP/2"), "{inspected}");
 }

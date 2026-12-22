@@ -13,8 +13,10 @@ mod ech;
 
 type Handle = *mut c_void;
 
-/// ALPN wire format for HTTP/1.1 only; HTTP/2 is refused.
+/// ALPN wire format for HTTP/1.1 only.
 const HTTP_1_1: &[u8] = b"\x08http/1.1";
+/// ALPN wire format offered to apps, HTTP/2 preferred.
+const H2_OR_HTTP_1_1: &[u8] = b"\x02h2\x08http/1.1";
 
 #[link(name = "ssl")]
 extern "C" {
@@ -76,6 +78,8 @@ extern "C" {
     fn SSL_write(tls: Handle, input: *const c_void, size: c_int) -> c_int;
     fn SSL_CTX_callback_ctrl(context: Handle, command: c_int, callback: NameCallback) -> c_long;
     fn SSL_get_servername(tls: Handle, kind: c_int) -> *const c_char;
+    fn SSL_get0_alpn_selected(tls: Handle, data: *mut *const u8, length: *mut c_uint);
+    fn SSL_set_options(tls: Handle, options: u64) -> u64;
     fn OSSL_ECHSTORE_new(library: Handle, properties: *const c_char) -> Handle;
     fn OSSL_ECHSTORE_free(store: Handle);
     fn OSSL_ECHSTORE_new_config(
@@ -265,11 +269,14 @@ pub struct Named {
     pub stream: TlsStream,
     pub name: String,
     pub ech: Ech,
+    /// The app negotiated HTTP/2.
+    pub h2: bool,
 }
 
 /// Prefix of the error for an app whose ECH key the proxy cannot read.
 pub const ECH_RETRY_SENT: &str = "ECH retry sent";
 
+#[cfg(test)]
 extern "C" fn select_http_1_1(
     _tls: Handle,
     out: *mut *const u8,
@@ -278,6 +285,28 @@ extern "C" fn select_http_1_1(
     client_length: c_uint,
     _argument: Handle,
 ) -> c_int {
+    select(HTTP_1_1, out, out_length, client, client_length)
+}
+
+extern "C" fn select_h2_or_http_1_1(
+    _tls: Handle,
+    out: *mut *const u8,
+    out_length: *mut u8,
+    client: *const u8,
+    client_length: c_uint,
+    _argument: Handle,
+) -> c_int {
+    select(H2_OR_HTTP_1_1, out, out_length, client, client_length)
+}
+
+/// Picks the first of `ours` the app offers; anything else ends the handshake.
+fn select(
+    ours: &'static [u8],
+    out: *mut *const u8,
+    out_length: *mut u8,
+    client: *const u8,
+    client_length: c_uint,
+) -> c_int {
     const NEGOTIATED: c_int = 1;
     const OK: c_int = 0;
     const ALERT_FATAL: c_int = 2;
@@ -285,8 +314,8 @@ extern "C" fn select_http_1_1(
         SSL_select_next_proto(
             out,
             out_length,
-            HTTP_1_1.as_ptr(),
-            HTTP_1_1.len() as c_uint,
+            ours.as_ptr(),
+            ours.len() as c_uint,
             client,
             client_length,
         )
@@ -465,7 +494,7 @@ impl TlsStream {
         unsafe {
             ERR_clear_error();
             let context = Self::context(TLS_server_method())?;
-            SSL_CTX_set_alpn_select_cb(context.0, select_http_1_1, ptr::null_mut());
+            SSL_CTX_set_alpn_select_cb(context.0, select_h2_or_http_1_1, ptr::null_mut());
             if let Some(keys) = keys {
                 if SSL_CTX_set1_echstore(context.0, keys.0 .0) != 1 {
                     return Err(io::Error::other("Could not enable ECH"));
@@ -514,7 +543,16 @@ impl TlsStream {
                 _ => name,
             }
             .ok_or_else(|| io::Error::other("The app sent no server name"))?;
-            Ok(Named { stream, name, ech })
+            let (mut protocol, mut length) = (ptr::null(), 0);
+            SSL_get0_alpn_selected(tls, &mut protocol, &mut length);
+            let h2 = !protocol.is_null()
+                && std::slice::from_raw_parts(protocol, length as usize) == b"h2";
+            Ok(Named {
+                stream,
+                name,
+                ech,
+                h2,
+            })
         }
     }
 
@@ -638,6 +676,160 @@ impl Write for TlsStream {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// A session driven by tokio after its handshake, for the HTTP/2 server.
+pub struct AsyncTls {
+    // Declared first so it deregisters before the socket closes.
+    readiness: tokio::io::unix::AsyncFd<std::os::fd::RawFd>,
+    stream: TlsStream,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Read,
+    Write,
+}
+
+impl TlsStream {
+    /// Switches the socket to non-blocking I/O. Call inside a tokio runtime.
+    pub fn into_async(self) -> io::Result<AsyncTls> {
+        const SET_MODE: c_int = 33;
+        // hyper may retry a write from a different buffer, or with less data.
+        const PARTIAL_AND_MOVING: c_long = 0x1 | 0x2;
+        // HTTP/2 frames carry their length, so an app that drops TCP without a close
+        // notification cannot truncate a message unnoticed.
+        const IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
+        unsafe {
+            SSL_ctrl(self.tls.0, SET_MODE, PARTIAL_AND_MOVING, ptr::null_mut());
+            SSL_set_options(self.tls.0, IGNORE_UNEXPECTED_EOF);
+        }
+        self._socket.set_nonblocking(true)?;
+        Ok(AsyncTls {
+            // SAFETY: the descriptor belongs to `stream`, which is dropped after `readiness`.
+            readiness: unsafe { tokio::io::unix::AsyncFd::register(self._socket.as_raw_fd()) }?,
+            stream: self,
+        })
+    }
+}
+
+impl AsyncTls {
+    /// Retries `operation` until it moves data, waiting on whichever direction OpenSSL needs.
+    /// TLS 1.3 can need to write while reading, for example to answer a key update.
+    fn poll_operation(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        first: Want,
+        mut operation: impl FnMut(Handle) -> c_int,
+    ) -> std::task::Poll<io::Result<Option<usize>>> {
+        use std::task::{ready, Poll};
+        let tls = self.stream.tls.0;
+        let mut want = first;
+        loop {
+            let mut guard = match want {
+                Want::Read => ready!(self.readiness.poll_read_ready(context))?,
+                Want::Write => ready!(self.readiness.poll_write_ready(context))?,
+            };
+            unsafe { ERR_clear_error() };
+            let result = operation(tls);
+            if result > 0 {
+                return Poll::Ready(Ok(Some(result as usize)));
+            }
+            let needed = match unsafe { SSL_get_error(tls, result) } {
+                2 => Want::Read,
+                3 => Want::Write,
+                // The app closed the session.
+                6 => return Poll::Ready(Ok(None)),
+                // A socket error, such as the app resetting the connection; its kind is kept so
+                // callers can tell the app went away.
+                5 => {
+                    let error = io::Error::last_os_error();
+                    return Poll::Ready(Err(
+                        if error.raw_os_error().is_some_and(|code| code != 0) {
+                            error
+                        } else {
+                            io::ErrorKind::UnexpectedEof.into()
+                        },
+                    ));
+                }
+                _ => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("TLS transfer failed ({})", last_error()),
+                    )))
+                }
+            };
+            if needed == want {
+                guard.clear_ready();
+            }
+            want = needed;
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for AsyncTls {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let space = buffer.initialize_unfilled();
+        if space.is_empty() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let limit = space.len().min(c_int::MAX as usize) as c_int;
+        let target = space.as_mut_ptr();
+        this.poll_operation(context, Want::Read, |tls| unsafe {
+            SSL_read(tls, target.cast(), limit)
+        })
+        .map_ok(|read| buffer.advance(read.unwrap_or(0)))
+    }
+}
+
+impl tokio::io::AsyncWrite for AsyncTls {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let limit = data.len().min(c_int::MAX as usize) as c_int;
+        self.get_mut()
+            .poll_operation(context, Want::Write, |tls| unsafe {
+                SSL_write(tls, data.as_ptr().cast(), limit)
+            })
+            .map(|result| match result {
+                Ok(Some(written)) => Ok(written),
+                Ok(None) => Err(io::ErrorKind::BrokenPipe.into()),
+                Err(error) => Err(error),
+            })
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        // Records go straight to the socket.
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        // A sent close notification counts as done; the app's own is not awaited.
+        self.get_mut()
+            .poll_operation(context, Want::Write, |tls| {
+                match unsafe { SSL_shutdown(tls) } {
+                    0 => 1,
+                    result => result,
+                }
+            })
+            .map_ok(|_| ())
     }
 }
 

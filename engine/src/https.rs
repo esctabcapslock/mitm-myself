@@ -16,9 +16,8 @@ use std::{
 /// Its flag is true when only part of the request could be shown to it (streamed or undecodable
 /// body), so it can refuse the request instead of letting rules be bypassed.
 /// The forwarded request keeps its other headers and gets a matching Content-Length.
-/// Apps that offer h2 are relayed over HTTP/2, one inspection per stream; others make one
-/// HTTP/1.1 exchange. A ClientHello with an ECH extension always takes the HTTP/1.1 path,
-/// whose TLS stack can decrypt ECH and send retry configs.
+/// Apps that negotiate h2 are relayed over HTTP/2, one inspection per stream; others make one
+/// HTTP/1.1 exchange. Both run over the same OpenSSL session, which also handles ECH.
 /// The app's handshake comes first, so the origin is reached under the name it revealed,
 /// which ECH can hide from `host` (then the outer public name).
 /// Returns the bytes sent to and received from the origin and its TLS session.
@@ -35,12 +34,6 @@ pub fn relay(
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
     }
-    let hello = crate::http2::peek_hello(&client).map_err(stage("app TLS"))?;
-    if hello.h2 && !hello.ech {
-        let identity = (server.issue)(host)
-            .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
-        return crate::http2::relay(client, origin, host, port, &identity, ca_bundle, inspect);
-    }
     // The sockets are shared with the TLS streams, so timeouts can be relaxed later.
     let (client_control, origin_control) = (client.try_clone()?, origin.try_clone()?);
     let named = TlsStream::accept_named(client, server.ech, server.issue).map_err(|error| {
@@ -54,6 +47,19 @@ pub fn relay(
         }
     })?;
     let (name, ech) = (named.name, named.ech);
+    // Without decryption the handshake carries the name the helper routed by.
+    if !matches!(ech, Ech::Accepted { .. }) && !name.eq_ignore_ascii_case(host) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("app TLS: server name {name} does not match {host}"),
+        ));
+    }
+    if named.h2 {
+        let mut transfer =
+            crate::http2::relay(named.stream, origin, &name, port, ca_bundle, inspect)?;
+        transfer.ech = ech;
+        return Ok(transfer);
+    }
     let mut downstream = BufReader::new(named.stream);
     let mut upstream = TlsStream::connect(origin, &name, ca_bundle).map_err(stage("server TLS"))?;
     let captured = request(&mut downstream, &name, port).map_err(stage("reading the request"))?;
