@@ -147,7 +147,8 @@ private final class Store: @unchecked Sendable {
             }
             let relay = UUID()
             self.activeRelays[relay] = cancellation.signal
-            DispatchQueue.global().async {
+            // Relays can last minutes; a thread each keeps them from starving Dispatch's pool.
+            Thread.detachNewThread {
                 let relayed: Bool = {
                     if udp {
                         return ip.withCString { address in

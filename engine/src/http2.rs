@@ -38,6 +38,10 @@ const MAX_STREAMS: u32 = 100;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Model replies can take minutes to start.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
+/// A connection with no open stream for this long is closed, so idle connections the app keeps
+/// do not hold relay threads.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+const IDLE_CHECK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
 
 /// True if the app's ClientHello offers h2. The hello is peeked, so either TLS stack can
 /// still take the handshake.
@@ -105,12 +109,44 @@ struct Job {
     reply: oneshot::Sender<io::Result<Option<Vec<u8>>>>,
 }
 
-#[derive(Default)]
 struct Totals {
     sent: Cell<u64>,
     received: Cell<u64>,
     partial: Cell<bool>,
     refused: RefCell<Option<String>>,
+    /// Streams being handled or whose response is still being relayed.
+    active: Cell<usize>,
+    idle_since: Cell<Instant>,
+}
+
+impl Default for Totals {
+    fn default() -> Self {
+        Self {
+            sent: Cell::default(),
+            received: Cell::default(),
+            partial: Cell::default(),
+            refused: RefCell::default(),
+            active: Cell::default(),
+            idle_since: Cell::new(Instant::now()),
+        }
+    }
+}
+
+/// Counts one stream as active until dropped.
+struct Active(Rc<Totals>);
+
+impl Active {
+    fn new(totals: &Rc<Totals>) -> Self {
+        totals.active.set(totals.active.get() + 1);
+        Self(totals.clone())
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.set(self.0.active.get() - 1);
+        self.0.idle_since.set(Instant::now());
+    }
 }
 
 /// Relays one HTTP/2 connection. `inspect` sees each request as HTTP/1.1-style text and may
@@ -183,6 +219,8 @@ pub(crate) fn relay(
             .keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(20));
         let mut connection = pin!(builder.serve_connection(TokioIo::new(downstream), service));
+        let mut tick = tokio::time::interval(IDLE_CHECK);
+        let mut closing = false;
         // The inspector borrows its caller, so it runs here instead of in the stream tasks.
         loop {
             tokio::select! {
@@ -192,6 +230,13 @@ pub(crate) fn relay(
                 }
                 Some(job) = pending.recv() => {
                     let _ = job.reply.send(inspect(&job.view, job.partial));
+                }
+                _ = tick.tick(), if !closing => {
+                    if totals.active.get() == 0 && totals.idle_since.get().elapsed() >= IDLE_TIMEOUT {
+                        // Sends GOAWAY; the app opens a new connection for its next request.
+                        connection.as_mut().graceful_shutdown();
+                        closing = true;
+                    }
                 }
             }
         }
@@ -242,12 +287,14 @@ fn status(code: StatusCode) -> Reply {
     let mut response = Response::new(Counted {
         inner: None,
         received: None,
+        _active: None,
     });
     *response.status_mut() = code;
     response
 }
 
 async fn handle(shared: Rc<Shared>, request: Request<Incoming>) -> io::Result<Reply> {
+    let active = Active::new(&shared.totals);
     if request.method() == Method::CONNECT {
         return Ok(status(StatusCode::NOT_IMPLEMENTED));
     }
@@ -344,6 +391,7 @@ async fn handle(shared: Rc<Shared>, request: Request<Incoming>) -> io::Result<Re
         Counted {
             inner: Some(body),
             received: Some(shared.totals.clone()),
+            _active: Some(active),
         },
     ))
 }
@@ -682,6 +730,8 @@ impl Body for Outgoing {
 struct Counted {
     inner: Option<Incoming>,
     received: Option<Rc<Totals>>,
+    /// Keeps the stream active until hyper drops the body.
+    _active: Option<Active>,
 }
 
 impl Body for Counted {
@@ -743,6 +793,8 @@ mod tests {
         inspected: Vec<Vec<u8>>,
         forwarded: Vec<u8>,
         replies: Vec<(u16, Bytes)>,
+        /// The relay closed the idle connection while the client kept it open.
+        closed_when_idle: bool,
     }
 
     struct Certificates {
@@ -903,7 +955,7 @@ mod tests {
                 .handshake(TokioIo::new(tls))
                 .await
                 .unwrap();
-            tokio::task::spawn_local(connection);
+            let driver = tokio::task::spawn_local(connection);
             let mut replies = Vec::new();
             for request in requests {
                 let response = sender.send_request(request).await.unwrap();
@@ -911,8 +963,12 @@ mod tests {
                 let body = response.into_body().collect().await.unwrap().to_bytes();
                 replies.push((status, body));
             }
-            replies
+            let closed = tokio::time::timeout(Duration::from_secs(5), driver)
+                .await
+                .is_ok();
+            (replies, closed)
         });
+        let (replies, closed_when_idle) = replies;
         // Closes the client connection, so the relay sees the end.
         drop(local);
         drop(runtime);
@@ -925,6 +981,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap_or_default(),
             replies,
+            closed_when_idle,
         }
     }
 
@@ -963,6 +1020,10 @@ mod tests {
             vec![post("example.org", "name=ann&token=12345")],
         );
         assert_eq!(outcome.replies, vec![(200, Bytes::from_static(b"ok"))]);
+        assert!(
+            outcome.closed_when_idle,
+            "idle connections must not hold the relay"
+        );
         assert_eq!(outcome.inspected.len(), 1);
         let inspected = String::from_utf8(outcome.inspected[0].clone()).unwrap();
         assert!(inspected.starts_with("POST /a HTTP/2\r\nhost: example.org\r\n"));
