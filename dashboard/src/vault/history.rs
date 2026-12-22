@@ -1,6 +1,10 @@
 //! The Connections tab: history, details, and row actions.
 use super::*;
 
+/// Helper detail for a flow the app closed before sending data, such as the losing attempt of a
+/// parallel IPv4 and IPv6 connection. Its owner is usually gone before it can be found.
+pub(super) const CLOSED_BEFORE_DATA: &str = "closed-before-data";
+
 impl Vault {
     pub(super) fn requests_ui(&self, ui: &mut egui::Ui, free: bool) {
         let Some(certificate) = self
@@ -111,6 +115,10 @@ print("Created requests-ca.pem")'"#,
         detail: &str,
     ) -> (String, String) {
         let pretty = |text: &str| text.replace("TLSv", "TLS ");
+        if detail == CLOSED_BEFORE_DATA {
+            let label = self.text("TCP · Closed before sending data").to_owned();
+            return (label.clone(), label);
+        }
         if !detail.is_empty() && state != "inspectionFailed" {
             let short = detail
                 .split(" · ")

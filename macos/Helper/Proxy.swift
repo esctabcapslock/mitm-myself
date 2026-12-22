@@ -164,6 +164,16 @@ final class Proxy: @unchecked Sendable {
         }
         let reportedApp = found.map { reportedAppIdentifier(app, pid: $0.pid) } ?? app
         let flow = flowIDs.next()
+        if serverName == .closed {
+            // Nothing to relay: record why the row has no app or protocol, and skip the origin.
+            _ = control.publish(FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed", process: process,
+                                          tls: false, flow: flow))
+            var event = FlowEvent(app: reportedApp, host: host, ip: ip, action: "detail", flow: flow)
+            event.detail = FlowEvent.closedBeforeData
+            _ = control.publish(event)
+            close(client)
+            return
+        }
         _ = control.publish(FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed", process: process,
                                       tls: !host.isEmpty || serverName == .encrypted || serverName == .withoutName,
                                       flow: flow))
@@ -224,7 +234,7 @@ final class Proxy: @unchecked Sendable {
             var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             guard poll(&poller, 1, 200) > 0 else { continue }
             let count = recv(fd, &buffer, buffer.count, MSG_PEEK)
-            guard count > 0 else { return .absent }
+            guard count > 0 else { return previous == 0 ? .closed : .absent }
             let result = parseServerName(Data(buffer[..<count]))
             if result != .incomplete || count == buffer.count {
                 return result == .incomplete ? .absent : result

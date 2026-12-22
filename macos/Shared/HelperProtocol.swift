@@ -20,6 +20,10 @@ struct FlowEvent: Codable {
     /// Identifies the flow across its "passed", "detail", and "usage" events. Unique for this
     /// helper's lifetime and across restarts, so the vault can tie later events to the right row.
     var flow: UInt64? = nil
+
+    /// Detail for a flow the app closed before sending any data, such as the losing attempt of
+    /// a parallel IPv4 and IPv6 connection. Its owner is usually gone before it can be found.
+    static let closedBeforeData = "closed-before-data"
 }
 
 /// Lists the dashboard sends to the helper. A missing list is left unchanged.

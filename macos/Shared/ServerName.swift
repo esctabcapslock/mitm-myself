@@ -9,6 +9,8 @@ enum ServerName: Equatable {
     case encrypted
     /// More bytes are needed to decide.
     case incomplete
+    /// The client closed the connection before sending anything.
+    case closed
 }
 
 /// Reads the SNI host name from the first TLS record of a connection.

@@ -17,6 +17,7 @@ impl Vault {
         reason: &str,
         has_body: bool,
         process: &str,
+        closed_early: bool,
     ) {
         let colors = theme::palette(ui);
         components::card(ui, |ui| {
@@ -52,6 +53,8 @@ impl Vault {
                         self.text("Identification"),
                         if process.contains_key("pid") {
                             self.text("Process found, signing ID unavailable")
+                        } else if closed_early {
+                            self.text("Closed before the app could be identified")
                         } else {
                             self.text("Socket owner unavailable")
                         }
@@ -241,6 +244,7 @@ impl Vault {
                             },
                             has_body == "1" && !expired,
                             process,
+                            detail == history::CLOSED_BEFORE_DATA,
                         );
                     });
                 (close, resize)
