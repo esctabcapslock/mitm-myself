@@ -42,8 +42,7 @@ struct VaultUnlockResult: Codable {
                        reply: @escaping @Sendable (Bool) -> Void)
     func blockDomain(_ domain: String, reply: @escaping @Sendable (Data?) -> Void)
     func flowBody(_ id: UInt64, reply: @escaping @Sendable (Data?) -> Void)
-    func recordDetail(_ app: String, host: String, ip: String, detail: String,
-                      reply: @escaping @Sendable (Bool) -> Void)
+    func recordDetail(flow: UInt64, detail: String, reply: @escaping @Sendable (Bool) -> Void)
     func recordUsage(_ app: String, up: UInt64, down: UInt64,
                      reply: @escaping @Sendable (Bool) -> Void)
     func replacements(reply: @escaping @Sendable (Data?) -> Void)
@@ -54,7 +53,7 @@ struct VaultUnlockResult: Codable {
                     reply: @escaping @Sendable (Bool) -> Void)
     func updateDomains(_ source: String, reply: @escaping @Sendable (Bool) -> Void)
     func record(_ app: String, host: String, ip: String, transport: String,
-                listed: Bool, tls: Bool, process: String, reply: @escaping @Sendable (Bool) -> Void)
+                listed: Bool, tls: Bool, process: String, flow: UInt64, reply: @escaping @Sendable (Bool) -> Void)
     func recordInspected(_ app: String, host: String, ip: String, transport: String,
                          listed: Bool, request: Data, reply: @escaping @Sendable (Bool) -> Void)
 }

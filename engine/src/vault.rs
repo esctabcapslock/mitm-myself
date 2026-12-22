@@ -108,7 +108,7 @@ impl Vault {
           "CREATE VIEW IF NOT EXISTS shown AS SELECT * FROM flows WHERE app<>'org.mitmmyself.Vault'",
           "CREATE TABLE IF NOT EXISTS usage(hour INTEGER NOT NULL,app TEXT NOT NULL,up INTEGER NOT NULL,down INTEGER NOT NULL,PRIMARY KEY(hour,app))",
           "CREATE TRIGGER IF NOT EXISTS trim AFTER INSERT ON flows BEGIN DELETE FROM flows WHERE id<=NEW.id-4096; END"] { self.query(sql,&[])?; }
-        for column in ["detail", "process"] {
+        for column in ["detail", "process", "flow"] {
             if self
                 .query(
                     "SELECT 1 FROM pragma_table_info('flows') WHERE name=?",
@@ -381,7 +381,7 @@ impl Vault {
                     _ if v.get("tls").and_then(|value| value.as_str()) == Some("1") => "tls",
                     _ => "observed",
                 };
-                self.record_flow(
+                let id = self.record_flow(
                     fields,
                     hits,
                     state,
@@ -389,6 +389,17 @@ impl Vault {
                     None,
                     v.get("process").and_then(Value::as_str).unwrap_or(""),
                 )?;
+                // Later events about the same connection find the row by this number.
+                if let Some(flow) = v
+                    .get("flow")
+                    .and_then(Value::as_str)
+                    .filter(|flow| flow.parse::<u64>().is_ok_and(|flow| flow != 0))
+                {
+                    self.query(
+                        "UPDATE flows SET flow=? WHERE id=?",
+                        &[flow, &id.to_string()],
+                    )?;
+                }
                 Ok(json!(true))
             }
             "recordBlocked" => {
@@ -442,16 +453,15 @@ impl Vault {
                 Ok(json!(list))
             }
             "recordDetail" => {
-                // Names the TLS session of the newest matching flow that has no detail yet.
+                // Names the TLS session of the flow the helper numbered, once.
                 let detail = field("detail")?;
-                if detail.len() > 200 {
+                let flow: u64 = field("flow")?.parse().map_err(|_| ())?;
+                if detail.len() > 200 || flow == 0 {
                     return Err(());
                 }
                 self.query(
-                    "UPDATE flows SET detail=? WHERE id=(SELECT max(id) FROM flows \
-                     WHERE app=? AND host=? AND ip=? AND detail IS NULL AND state<>'inspected' \
-                     AND at>=unixepoch()-120)",
-                    &[detail, field("app")?, field("host")?, field("ip")?],
+                    "UPDATE flows SET detail=? WHERE flow=? AND detail IS NULL",
+                    &[detail, &flow.to_string()],
                 )?;
                 Ok(json!(true))
             }
@@ -1121,27 +1131,39 @@ mod tests {
         );
         assert!(vault.command("flowBody", &json!({ "id": "x" })).is_err());
 
-        // A passed flow gets its TLS session named once; inspected rows are left alone.
-        vault
-            .command(
-                "record",
-                &json!({"app": "a", "host": "h.example.org", "ip": "192.0.2.2", "proto": "TCP", "listed": "0", "tls": "1"}),
-            )
-            .unwrap();
-        let detail = json!({"app": "a", "host": "h.example.org", "ip": "192.0.2.2", "detail": "TLSv1.3 · TLS_AES_256_GCM_SHA384"});
-        vault.command("recordDetail", &detail).unwrap();
-        vault
-            .command(
-                "recordDetail",
-                &json!({"app": "a", "host": "h.example.org", "ip": "192.0.2.2", "detail": "other"}),
-            )
-            .unwrap();
+        // Two flows to the same host get their own TLS session, whatever order they report in.
+        for flow in ["1001", "1002"] {
+            vault
+                .command(
+                    "record",
+                    &json!({"app": "a", "host": "h.example.org", "ip": "192.0.2.2", "proto": "TCP", "listed": "0", "tls": "1", "flow": flow}),
+                )
+                .unwrap();
+        }
+        for (flow, detail) in [
+            ("1002", "TLSv1.3 · TLS_AES_256_GCM_SHA384"),
+            ("1001", "TLSv1.2 · ECDHE-RSA-AES128-GCM-SHA256"),
+            ("1001", "other"),
+        ] {
+            vault
+                .command("recordDetail", &json!({"flow": flow, "detail": detail}))
+                .unwrap();
+        }
         assert_eq!(
             vault
-                .query("SELECT detail FROM flows WHERE app='a'", &[])
+                .query(
+                    "SELECT flow,detail FROM flows WHERE app='a' ORDER BY flow",
+                    &[]
+                )
                 .unwrap(),
-            vec![vec!["TLSv1.3 · TLS_AES_256_GCM_SHA384"]]
+            vec![
+                vec!["1001", "TLSv1.2 · ECDHE-RSA-AES128-GCM-SHA256"],
+                vec!["1002", "TLSv1.3 · TLS_AES_256_GCM_SHA384"]
+            ]
         );
+        assert!(vault
+            .command("recordDetail", &json!({"flow": "0", "detail": "x"}))
+            .is_err());
 
         let list = vault
             .command("blockDomain", &json!({"domain": "Tracker.Example.org"}))

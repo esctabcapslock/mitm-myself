@@ -17,6 +17,9 @@ struct FlowEvent: Codable {
     var down: UInt64? = nil
     /// Protocol and cipher, set only on a "detail" event.
     var detail: String? = nil
+    /// Identifies the flow across its "passed", "detail", and "usage" events. Unique for this
+    /// helper's lifetime and across restarts, so the vault can tie later events to the right row.
+    var flow: UInt64? = nil
 }
 
 /// Lists the dashboard sends to the helper. A missing list is left unchanged.

@@ -109,7 +109,7 @@ func config(_ fd: Int32, blocked: [String]?, inspected: [String]?, exceptions: [
     usleep(200_000)
 }
 
-struct Event: Decodable { let app, host, ip, action: String; let up, down: UInt64? }
+struct Event: Decodable { let app, host, ip, action: String; let up, down, flow: UInt64? }
 
 /// Next flow event on the control socket. Usage and detail reports follow a flow and are skipped here.
 func nextFlowEvent(_ fd: Int32) -> (message: (payload: Data, descriptor: Int32?), event: Event) {
@@ -157,8 +157,11 @@ close(c)
 message = receiveMessage(on: control)!
 event = try! JSONDecoder().decode(Event.self, from: message.payload)
 check(event.action == "passed" && event.host == "allowed.example.net", "passed event reports the server name")
+let passedFlow = event.flow
+check(passedFlow != nil && passedFlow != 0, "passed event carries a flow number")
 message = receiveMessage(on: control)!
 event = try! JSONDecoder().decode(Event.self, from: message.payload)
+check(event.flow == passedFlow, "usage event carries the same flow number")
 check(event.action == "usage" && event.app == "org.test.client" && event.up == UInt64(allowed.count) && event.down == UInt64(allowed.count),
       "usage event reports the bytes moved in each direction")
 

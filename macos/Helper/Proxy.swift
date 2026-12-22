@@ -19,6 +19,7 @@ final class Proxy: @unchecked Sendable {
     /// Signing identifier of the vault service, whose upstream legs are not separate connections.
     static let vaultIdentifier = "org.mitmmyself.Vault"
     private let vaultRequirement: String?
+    private let flowIDs = FlowIDs()
 
     init(settings: Settings, control: ControlServer, user: uid_t, destinationOverride: sockaddr_storage?,
          vaultRequirement: String? = nil)
@@ -162,9 +163,11 @@ final class Proxy: @unchecked Sendable {
             return
         }
         let reportedApp = found.map { reportedAppIdentifier(app, pid: $0.pid) } ?? app
+        let flow = flowIDs.next()
         _ = control.publish(FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed", process: process,
-                                      tls: !host.isEmpty || serverName == .encrypted || serverName == .withoutName))
-        passThrough(client, to: destination, report: FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed"))
+                                      tls: !host.isEmpty || serverName == .encrypted || serverName == .withoutName,
+                                      flow: flow))
+        passThrough(client, to: destination, report: FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed", flow: flow))
     }
 
     enum DatagramAction {
@@ -190,7 +193,7 @@ final class Proxy: @unchecked Sendable {
             return .inspect(FlowEvent(app: app, host: host, ip: ip, action: "relay", process: process, tls: true, transport: "UDP", port: destination.port))
         }
         if !isVault {
-            let event = FlowEvent(app: reportedAppIdentifier(app, pid: client.pid), host: host, ip: ip, action: "passed", process: process, tls: true, transport: "UDP", port: destination.port)
+            let event = FlowEvent(app: reportedAppIdentifier(app, pid: client.pid), host: host, ip: ip, action: "passed", process: process, tls: true, transport: "UDP", port: destination.port, flow: flowIDs.next())
             _ = control.publish(event)
             return .forward(event)
         }
@@ -203,7 +206,7 @@ final class Proxy: @unchecked Sendable {
 
     func reportUninspectedDatagram(_ event: FlowEvent) {
         let passed = FlowEvent(app: event.app, host: event.host, ip: event.ip, action: "passed",
-                               process: event.process, tls: event.tls, transport: event.transport, port: event.port)
+                               process: event.process, tls: event.tls, transport: event.transport, port: event.port, flow: event.flow)
         _ = control.publish(passed)
     }
 
@@ -347,7 +350,7 @@ final class Proxy: @unchecked Sendable {
         guard let flow else { return nil }
         let control = control
         return { detail in
-            var event = FlowEvent(app: flow.app, host: flow.host, ip: flow.ip, action: "detail")
+            var event = FlowEvent(app: flow.app, host: flow.host, ip: flow.ip, action: "detail", flow: flow.flow)
             event.detail = detail
             _ = control.publish(event)
         }
@@ -356,7 +359,7 @@ final class Proxy: @unchecked Sendable {
     /// Sends bytes moved since the last report. Nothing is sent for empty or unattributed flows.
     func reportUsage(_ flow: FlowEvent?, _ bytes: (up: UInt64, down: UInt64)) {
         guard let flow, bytes.up + bytes.down > 0 else { return }
-        var event = FlowEvent(app: flow.app, host: flow.host, ip: flow.ip, action: "usage")
+        var event = FlowEvent(app: flow.app, host: flow.host, ip: flow.ip, action: "usage", flow: flow.flow)
         event.up = bytes.up
         event.down = bytes.down
         _ = control.publish(event)
@@ -391,4 +394,17 @@ func connectSocket(_ address: sockaddr_storage) -> Int32? {
     }
     _ = fcntl(fd, F_SETFL, flags)
     return fd
+}
+
+/// Hands out flow identifiers: the start time in the high bits, a counter in the low bits.
+private final class FlowIDs: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counter: UInt64 = .init(Date().timeIntervalSince1970) << 24
+
+    func next() -> UInt64 {
+        lock.withLock {
+            counter += 1
+            return counter
+        }
+    }
 }

@@ -360,10 +360,9 @@ private final class Session: NSObject, VaultEndpoint {
         store.run("flowBody", ["id": String(id)], owner: self.id, reply: reply)
     }
 
-    func recordDetail(_ app: String, host: String, ip: String, detail: String,
-                      reply: @escaping @Sendable (Bool) -> Void)
-    {
-        store.run("recordDetail", ["app": app, "host": host, "ip": ip, "detail": detail]) { reply($0 != nil) }
+    func recordDetail(flow: UInt64, detail: String, reply: @escaping @Sendable (Bool) -> Void) {
+        guard flow != 0 else { return reply(false) }
+        store.run("recordDetail", ["flow": String(flow), "detail": detail]) { reply($0 != nil) }
     }
 
     func recordUsage(_ app: String, up: UInt64, down: UInt64,
@@ -421,10 +420,11 @@ private final class Session: NSObject, VaultEndpoint {
     }
 
     func record(_ app: String, host: String, ip: String, transport: String,
-                listed: Bool, tls: Bool, process: String, reply: @escaping @Sendable (Bool) -> Void)
+                listed: Bool, tls: Bool, process: String, flow: UInt64, reply: @escaping @Sendable (Bool) -> Void)
     {
         store.run("record", ["app": app, "host": host, "ip": ip, "proto": transport,
-                             "listed": listed ? "1" : "0", "tls": tls ? "1" : "0", "process": process]) { reply($0 != nil) }
+                             "listed": listed ? "1" : "0", "tls": tls ? "1" : "0", "process": process,
+                             "flow": String(flow)]) { reply($0 != nil) }
     }
 
     func recordInspected(_ app: String, host: String, ip: String, transport: String,

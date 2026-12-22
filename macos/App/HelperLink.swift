@@ -169,10 +169,10 @@ final class HelperLink: @unchecked Sendable {
                 .recordBlocked(event.app, host: event.host, ip: event.ip, transport: transport, process: event.process ?? "") { _ in }
         case "passed":
             client.endpoint(onError: { _ in })?
-                .record(event.app, host: event.host, ip: event.ip, transport: transport, listed: false, tls: event.tls == true, process: event.process ?? "") { _ in }
+                .record(event.app, host: event.host, ip: event.ip, transport: transport, listed: false, tls: event.tls == true, process: event.process ?? "", flow: event.flow ?? 0) { _ in }
         case "detail":
             client.endpoint(onError: { _ in })?
-                .recordDetail(event.app, host: event.host, ip: event.ip, detail: event.detail ?? "") { _ in }
+                .recordDetail(flow: event.flow ?? 0, detail: event.detail ?? "") { _ in }
         case "usage":
             client.endpoint(onError: { _ in })?
                 .recordUsage(event.app, up: event.up ?? 0, down: event.down ?? 0) { _ in }
