@@ -8,6 +8,9 @@ use std::{
     ptr,
 };
 
+#[cfg(test)]
+mod ech;
+
 type Handle = *mut c_void;
 
 /// ALPN wire format for HTTP/1.1 only; HTTP/2 is refused.
