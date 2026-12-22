@@ -147,7 +147,7 @@ pub fn relay_socket(
     host: &str,
     identity: &Identity,
     ca_bundle: &std::path::Path,
-    inspect: impl FnMut(&Request<Bytes>, &Response<Bytes>),
+    inspect: impl FnMut(Seen<'_>) -> io::Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     let roots = load_roots(ca_bundle)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -200,14 +200,24 @@ async fn until_cancelled<T>(
     .await
 }
 
+/// What the inspector is shown for one stream.
+pub enum Seen<'a> {
+    /// The request as HTTP/1.1-style text, body decoded, before it is sent. `partial` is true
+    /// when the body could not be decoded. Returning a body replaces it; an error refuses
+    /// the stream.
+    Request { text: &'a [u8], partial: bool },
+    /// The origin's response, after the request was sent. The result is ignored.
+    Response(&'a Response<Bytes>),
+}
+
 /// Relays downstream HTTP/3 streams to their authenticated original destination.
-/// The callback receives decoded messages before the response is sent.
+/// Each request is inspected before it is sent, and each response before it is relayed.
 pub async fn relay(
     downstream: quinn::Incoming,
     destination: SocketAddr,
     host: &str,
     roots: RootCertStore,
-    mut inspect: impl FnMut(&Request<Bytes>, &Response<Bytes>),
+    mut inspect: impl FnMut(Seen<'_>) -> io::Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     let transport = tokio::time::timeout(EXCHANGE_TIMEOUT, downstream).await??;
     let mut connection = h3::server::Connection::new(h3_quinn::Connection::new(transport)).await?;
@@ -227,11 +237,42 @@ pub async fn relay(
             while let Some(chunk) = stream.recv_data().await? {
                 append_body(&mut body, chunk)?;
             }
-            let (parts, ()) = headers.into_parts();
-            let downstream_request = Request::from_parts(parts, Bytes::from(body));
-            let response =
-                request(destination, host, roots.clone(), downstream_request.clone()).await?;
-            inspect(&downstream_request, &response);
+            let (mut parts, ()) = headers.into_parts();
+            let encoding = crate::http2::joined(&parts.headers, &http::header::CONTENT_ENCODING);
+            let decoded = match &encoding {
+                Some(Some(encoding)) => crate::request::decode_body(encoding, &body),
+                _ => None,
+            };
+            let partial = encoding.is_some() && decoded.is_none();
+            let text = crate::http2::view(&parts, "HTTP/3", decoded.as_deref().unwrap_or(&body));
+            let replacement = match inspect(Seen::Request {
+                text: &text,
+                partial,
+            }) {
+                Ok(replacement) => replacement,
+                Err(_) => {
+                    // Refused before anything was sent; other streams go on.
+                    stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                    return Ok(());
+                }
+            };
+            // An undecodable body cannot be replaced under its original label.
+            let body = match replacement.filter(|_| !partial) {
+                Some(replacement) => {
+                    parts.headers.remove(http::header::CONTENT_ENCODING);
+                    parts.headers.remove(http::header::CONTENT_LENGTH);
+                    replacement
+                }
+                None => body,
+            };
+            let response = request(
+                destination,
+                host,
+                roots.clone(),
+                Request::from_parts(parts, Bytes::from(body)),
+            )
+            .await?;
+            inspect(Seen::Response(&response))?;
             let (parts, body) = response.into_parts();
             stream
                 .send_response(Response::from_parts(parts, ()))
@@ -281,6 +322,15 @@ mod tests {
 
     #[test]
     fn inspects_http3_at_original_address_with_verified_name() -> Result<()> {
+        relay_case(false)
+    }
+
+    #[test]
+    fn refused_http3_request_never_reaches_the_origin() -> Result<()> {
+        relay_case(true)
+    }
+
+    fn relay_case(refuse: bool) -> Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -294,6 +344,7 @@ mod tests {
                 let server =
                     quinn::Endpoint::server(server_config(&leaf)?, "127.0.0.1:0".parse()?)?;
                 let address = server.local_addr()?;
+                let (arrived, arrivals) = std::sync::mpsc::channel();
                 let task = tokio::spawn(async move {
                     let transport = server.accept().await.unwrap().await.unwrap();
                     let mut connection =
@@ -308,9 +359,11 @@ mod tests {
                         .resolve_request()
                         .await
                         .unwrap();
+                    arrived.send(()).unwrap();
                     assert_eq!(request.uri().path(), "/test");
                     let mut data = stream.recv_data().await.unwrap().unwrap();
-                    assert_eq!(data.copy_to_bytes(data.remaining()), "synthetic");
+                    // The origin gets the body the inspector returned.
+                    assert_eq!(data.copy_to_bytes(data.remaining()), "replaced");
                     stream.send_response(Response::new(())).await.unwrap();
                     stream
                         .send_data(Bytes::from_static(b"verified"))
@@ -332,17 +385,21 @@ mod tests {
                 let (observed, inspection) = std::sync::mpsc::channel();
                 let relay_task = tokio::spawn(async move {
                     let incoming = proxy.accept().await.unwrap();
-                    relay(
-                        incoming,
-                        address,
-                        "example.test",
-                        roots,
-                        |request, response| {
-                            observed
-                                .send((request.body().clone(), response.body().clone()))
-                                .unwrap();
-                        },
-                    )
+                    relay(incoming, address, "example.test", roots, |seen| {
+                        match seen {
+                            Seen::Request { text, .. } => {
+                                observed.send(text.to_vec()).unwrap();
+                                if refuse {
+                                    return Err(io::Error::other("refused"));
+                                }
+                                return Ok(Some(b"replaced".to_vec()));
+                            }
+                            Seen::Response(response) => {
+                                observed.send(response.body().to_vec()).unwrap();
+                            }
+                        }
+                        Ok(None)
+                    })
                     .await
                 });
                 let response = exchange(
@@ -352,11 +409,26 @@ mod tests {
                     Request::post(format!("https://example.test:{}/test", address.port()))
                         .body(Bytes::from_static(b"synthetic"))?,
                 )
-                .await?;
-                assert_eq!(response.body(), "verified");
-                let (request_body, response_body) = inspection.try_recv()?;
-                assert_eq!(request_body, "synthetic");
-                assert_eq!(response_body, "verified");
+                .await;
+                if refuse {
+                    assert!(response.is_err());
+                    assert!(arrivals.try_recv().is_err(), "origin got a refused request");
+                    assert!(inspection.try_recv().is_ok(), "the request was inspected");
+                    relay_task.abort();
+                    task.abort();
+                    return Ok(());
+                }
+                assert_eq!(response?.body(), "verified");
+                let request_text = String::from_utf8(inspection.try_recv()?)?;
+                assert!(
+                    request_text.starts_with("POST /test HTTP/3\r\n"),
+                    "{request_text}"
+                );
+                assert!(
+                    request_text.ends_with("\r\n\r\nsynthetic"),
+                    "{request_text}"
+                );
+                assert_eq!(inspection.try_recv()?, b"verified");
                 relay_task.abort();
                 task.abort();
                 Ok(())

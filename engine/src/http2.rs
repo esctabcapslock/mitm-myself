@@ -287,7 +287,7 @@ async fn handle(shared: Rc<Shared>, request: Request<Incoming>) -> io::Result<Re
         .partial
         .set(shared.totals.partial.get() || partial);
 
-    let view = view(&parts, decoded.as_deref().unwrap_or(&buffered));
+    let view = view(&parts, "HTTP/2", decoded.as_deref().unwrap_or(&buffered));
     let (reply, answer) = oneshot::channel();
     shared
         .jobs
@@ -349,7 +349,7 @@ async fn handle(shared: Rc<Shared>, request: Request<Incoming>) -> io::Result<Re
 }
 
 /// All values of a header joined as one list; `Some(None)` if a value is not text.
-fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<Option<String>> {
+pub(crate) fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<Option<String>> {
     let values: Vec<_> = headers.get_all(name).iter().collect();
     if values.is_empty() {
         return None;
@@ -391,9 +391,9 @@ async fn buffer(
 }
 
 /// The request as HTTP/1.1-style text, so rules and previews read it like any other.
-fn view(parts: &http::request::Parts, body: &[u8]) -> Vec<u8> {
+pub(crate) fn view(parts: &http::request::Parts, version: &str, body: &[u8]) -> Vec<u8> {
     let target = parts.uri.path_and_query().map_or("/", |path| path.as_str());
-    let mut text = format!("{} {target} HTTP/2\r\n", parts.method).into_bytes();
+    let mut text = format!("{} {target} {version}\r\n", parts.method).into_bytes();
     if let Some(authority) = parts.uri.authority() {
         text.extend_from_slice(format!("host: {authority}\r\n").as_bytes());
     }
@@ -819,7 +819,7 @@ mod tests {
                     async move {
                         let (parts, body) = request.into_parts();
                         let body = body.collect().await?.to_bytes();
-                        seen.send(view(&parts, &body)).unwrap();
+                        seen.send(view(&parts, "HTTP/2", &body)).unwrap();
                         Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                     }
                 });

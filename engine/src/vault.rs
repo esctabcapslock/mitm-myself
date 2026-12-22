@@ -650,6 +650,8 @@ impl HttpsExchange {
         self.transport = "UDP";
         let mut observed = false;
         let mut hits = 0u32;
+        let mut first: Option<String> = None;
+        let mut refused: Option<String> = None;
         let result = crate::http3::relay_socket(
             client,
             (cancellation, bridge_port),
@@ -657,17 +659,39 @@ impl HttpsExchange {
             &self.host,
             &identity,
             ca_bundle,
-            |request, response| {
-                observed = true;
-                for body in [request.body(), response.body()] {
-                    hits = hits.saturating_add(inspection.hits(body).unwrap_or(0));
+            |seen| match seen {
+                crate::http3::Seen::Request { text, partial } => {
+                    // Rules cannot be applied to what could not be read.
+                    if partial && inspection.has_rules() {
+                        let reason = "Request encoded in a way rules cannot check";
+                        refused.get_or_insert_with(|| reason.to_owned());
+                        return Err(std::io::Error::other(reason));
+                    }
+                    observed = true;
+                    hits = hits.saturating_add(inspection.hits(text).unwrap_or(0));
+                    first.get_or_insert_with(|| crate::preview::request_preview(text));
+                    replace_body(&inspection, text).inspect_err(|error| {
+                        refused.get_or_insert_with(|| error.to_string());
+                    })
+                }
+                crate::http3::Seen::Response(response) => {
+                    hits = hits.saturating_add(inspection.hits(response.body()).unwrap_or(0));
+                    Ok(None)
                 }
             },
         );
         self.origin_ip = Some(ip.to_string());
         if observed {
             self.observed = Some((ip.to_string(), Some(hits)));
-            self.detail = Some("HTTP/3 · QUIC · TLSv1.3".to_owned());
+            self.body = first;
+            let mut detail = "HTTP/3 · QUIC · TLSv1.3".to_owned();
+            if refused.is_some() {
+                detail.push_str(" · some requests refused");
+            }
+            self.detail = Some(detail);
+        } else if let (Ok(()), Some(reason)) = (&result, refused) {
+            self.failure = Some(format!("HTTP/3: {reason}"));
+            return false;
         }
         if let Err(error) = &result {
             let reason: String = error.to_string().chars().take(160).collect();
