@@ -330,203 +330,29 @@ print("Created requests-ca.pem")'"#,
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         let mut action: Option<RowAction> = None;
-        let more = egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.style_mut().interaction.selectable_labels = true;
-                ui.set_max_width((ui.available_width() - 12.0).max(0.0));
-                for Connection(
-                    time,
-                    app,
-                    host,
-                    ip,
-                    transport,
-                    tracker,
-                    state,
-                    matches,
-                    id,
-                    detail,
-                    has_body,
-                    _,
-                ) in rows.clone().take(self.history_limit)
-                {
-                    let transport = transport.to_ascii_uppercase();
-                    let (protocol, full_protocol) =
-                        self.protocol_label(state, &transport, !host.is_empty(), detail);
-                    let endpoint = if host.is_empty() { ip } else { host };
-                    let colors = theme::palette(ui);
-                    let sub = if host.is_empty() {
-                        history.app_name(app).to_owned()
-                    } else {
-                        format!("{} · {ip}", history.app_name(app))
-                    };
-                    let date = history.dates.get(time).unwrap_or(time);
-                    let timestamp = match time.parse::<u64>().ok().zip(now) {
-                        Some((recorded, now)) if now.saturating_sub(recorded) < 3600 => {
-                            let elapsed = now.saturating_sub(recorded);
-                            let minutes = elapsed / 60;
-                            let seconds = elapsed % 60;
-                            let relative = if minutes > 0 {
-                                format!(
-                                    "{minutes}{}{seconds}{}",
-                                    self.text("m "),
-                                    self.text("s ago"),
-                                )
-                            } else if elapsed > 0 {
-                                format!("{elapsed}{}", self.text("s ago"))
-                            } else {
-                                self.text("Just now").to_owned()
-                            };
-                            format!("{relative} · {date}")
-                        }
-                        _ => date.to_owned(),
-                    };
-                    let flow_id: Option<u64> = id.parse().ok();
-                    let open = flow_id.is_some() && self.expanded == flow_id;
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 72.0),
-                        egui::Sense::click(),
-                    );
-                    if response.hovered() || open {
-                        ui.painter()
-                            .rect_filled(rect, theme::RADIUS_SMALL, colors.tile);
+        let more =
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.style_mut().interaction.selectable_labels = true;
+                    ui.set_max_width((ui.available_width() - 12.0).max(0.0));
+                    for row in rows.clone().take(self.history_limit) {
+                        self.connection_row_ui(ui, row, history, now, &mut action);
                     }
-                    if response.clicked() && flow_id.is_some() {
-                        action = Some(RowAction::Toggle(flow_id, has_body == "1"));
+                    if self.history_app.is_none() && !history.stats.is_empty() {
+                        egui::CollapsingHeader::new(self.text("Connections by IP and Protocol"))
+                            .show(ui, |ui| {
+                                for (ip, transport, count) in &history.stats {
+                                    ui.label(format!("{ip} · {transport}: {count}"));
+                                }
+                            });
                     }
-                    response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().hline(
-                        rect.x_range(),
-                        rect.bottom(),
-                        egui::Stroke::new(1.0, colors.border.gamma_multiply(0.6)),
-                    );
-                    let inner = rect.shrink2(egui::vec2(GAP, 6.0));
-                    let compact = inner.width() < 680.0;
-                    ui.push_id(id, |ui| {
-                        ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .max_rect(inner)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            |ui| {
-                                let right = if compact {
-                                    (inner.width() * 0.48).min(152.0)
-                                } else {
-                                    (inner.width() * 0.62).min(460.0)
-                                };
-                                let left = (inner.width() - right - GAP).max(0.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(left, inner.height()),
-                                    egui::Layout::top_down(egui::Align::Min)
-                                        .with_main_align(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_size(egui::vec2(left, inner.height()));
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.add(
-                                            egui::Label::new(egui::RichText::new(endpoint).bold())
-                                                .selectable(false)
-                                                .truncate(),
-                                        )
-                                        .on_hover_text(endpoint);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(sub)
-                                                    .small()
-                                                    .color(colors.muted),
-                                            )
-                                            .selectable(false)
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(app);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&timestamp)
-                                                    .small()
-                                                    .color(colors.muted),
-                                            )
-                                            .selectable(false)
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&timestamp);
-                                    },
-                                );
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(right, inner.height()),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_size(egui::vec2(right, inner.height()));
-                                        ui.spacing_mut().item_spacing.x = GAP;
-                                        self.row_menu(
-                                            ui,
-                                            endpoint,
-                                            ip,
-                                            host,
-                                            app,
-                                            flow_id,
-                                            has_body == "1",
-                                            &mut action,
-                                        );
-                                        if !compact {
-                                            ui.label(
-                                                egui::RichText::new(protocol)
-                                                    .small()
-                                                    .color(colors.muted),
-                                            )
-                                            .on_hover_text(&full_protocol);
-                                        }
-                                        match state.as_str() {
-                                            "blocked" => components::badge(
-                                                ui,
-                                                &self.labeled(icons::PROHIBIT, "Blocked"),
-                                                Tone::Critical,
-                                            ),
-                                            "inspected" => components::badge(
-                                                ui,
-                                                &self.labeled(icons::SHIELD_CHECK, "Inspected"),
-                                                Tone::Good,
-                                            ),
-                                            "inspectionFailed" => components::badge(
-                                                ui,
-                                                &self.labeled(icons::WARNING, "Inspection failed"),
-                                                Tone::Warning,
-                                            ),
-                                            _ => {}
-                                        }
-                                        if !compact && *tracker == "1" {
-                                            components::badge(
-                                                ui,
-                                                &self.labeled(icons::EYE, "Tracker"),
-                                                Tone::Warning,
-                                            );
-                                        }
-                                        if !compact && state == "inspected" && matches != "0" {
-                                            components::badge(
-                                                ui,
-                                                &format!("{} {matches}", self.text("Data rule")),
-                                                Tone::Warning,
-                                            );
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                    });
-                }
-                if self.history_app.is_none() && !history.stats.is_empty() {
-                    egui::CollapsingHeader::new(self.text("Connections by IP and Protocol")).show(
-                        ui,
-                        |ui| {
-                            for (ip, transport, count) in &history.stats {
-                                ui.label(format!("{ip} · {transport}: {count}"));
-                            }
-                        },
-                    );
-                }
-                rows.count() > self.history_limit
-                    && ui
-                        .button(self.labeled(icons::CARET_DOWN, "Show More Connections"))
-                        .clicked()
-            })
-            .inner;
+                    rows.count() > self.history_limit
+                        && ui
+                            .button(self.labeled(icons::CARET_DOWN, "Show More Connections"))
+                            .clicked()
+                })
+                .inner;
         if more {
             self.history_limit += HISTORY_PAGE_SIZE;
         }
@@ -539,5 +365,180 @@ print("Created requests-ca.pem")'"#,
         if clear {
             self.confirm_clear = true;
         }
+    }
+
+    /// One row of the connection list.
+    fn connection_row_ui(
+        &self,
+        ui: &mut egui::Ui,
+        row: &Connection,
+        history: &Snapshot,
+        now: Option<u64>,
+        action: &mut Option<RowAction>,
+    ) {
+        let Connection(
+            time,
+            app,
+            host,
+            ip,
+            transport,
+            tracker,
+            state,
+            matches,
+            id,
+            detail,
+            has_body,
+            _,
+        ) = row;
+        let transport = transport.to_ascii_uppercase();
+        let (protocol, full_protocol) =
+            self.protocol_label(state, &transport, !host.is_empty(), detail);
+        let endpoint = if host.is_empty() { ip } else { host };
+        let colors = theme::palette(ui);
+        let sub = if host.is_empty() {
+            history.app_name(app).to_owned()
+        } else {
+            format!("{} · {ip}", history.app_name(app))
+        };
+        let date = history.dates.get(time).unwrap_or(time);
+        let timestamp = match time.parse::<u64>().ok().zip(now) {
+            Some((recorded, now)) if now.saturating_sub(recorded) < 3600 => {
+                let elapsed = now.saturating_sub(recorded);
+                let minutes = elapsed / 60;
+                let seconds = elapsed % 60;
+                let relative = if minutes > 0 {
+                    format!(
+                        "{minutes}{}{seconds}{}",
+                        self.text("m "),
+                        self.text("s ago"),
+                    )
+                } else if elapsed > 0 {
+                    format!("{elapsed}{}", self.text("s ago"))
+                } else {
+                    self.text("Just now").to_owned()
+                };
+                format!("{relative} · {date}")
+            }
+            _ => date.to_owned(),
+        };
+        let flow_id: Option<u64> = id.parse().ok();
+        let open = flow_id.is_some() && self.expanded == flow_id;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::click());
+        if response.hovered() || open {
+            ui.painter()
+                .rect_filled(rect, theme::RADIUS_SMALL, colors.tile);
+        }
+        if response.clicked() && flow_id.is_some() {
+            *action = Some(RowAction::Toggle(flow_id, has_body == "1"));
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom(),
+            egui::Stroke::new(1.0, colors.border.gamma_multiply(0.6)),
+        );
+        let inner = rect.shrink2(egui::vec2(GAP, 6.0));
+        let compact = inner.width() < 680.0;
+        ui.push_id(id, |ui| {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    let right = if compact {
+                        (inner.width() * 0.48).min(152.0)
+                    } else {
+                        (inner.width() * 0.62).min(460.0)
+                    };
+                    let left = (inner.width() - right - GAP).max(0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left, inner.height()),
+                        egui::Layout::top_down(egui::Align::Min)
+                            .with_main_align(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(left, inner.height()));
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(endpoint).bold())
+                                    .selectable(false)
+                                    .truncate(),
+                            )
+                            .on_hover_text(endpoint);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(sub).small().color(colors.muted),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            )
+                            .on_hover_text(app);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&timestamp).small().color(colors.muted),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            )
+                            .on_hover_text(&timestamp);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right, inner.height()),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(right, inner.height()));
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            self.row_menu(
+                                ui,
+                                endpoint,
+                                ip,
+                                host,
+                                app,
+                                flow_id,
+                                has_body == "1",
+                                action,
+                            );
+                            if !compact {
+                                ui.label(egui::RichText::new(protocol).small().color(colors.muted))
+                                    .on_hover_text(&full_protocol);
+                            }
+                            match state.as_str() {
+                                "blocked" => components::badge(
+                                    ui,
+                                    &self.labeled(icons::PROHIBIT, "Blocked"),
+                                    Tone::Critical,
+                                ),
+                                "inspected" => components::badge(
+                                    ui,
+                                    &self.labeled(icons::SHIELD_CHECK, "Inspected"),
+                                    Tone::Good,
+                                ),
+                                "inspectionFailed" => components::badge(
+                                    ui,
+                                    &self.labeled(icons::WARNING, "Inspection failed"),
+                                    Tone::Warning,
+                                ),
+                                _ => {}
+                            }
+                            if !compact && *tracker == "1" {
+                                components::badge(
+                                    ui,
+                                    &self.labeled(icons::EYE, "Tracker"),
+                                    Tone::Warning,
+                                );
+                            }
+                            if !compact && state == "inspected" && matches != "0" {
+                                components::badge(
+                                    ui,
+                                    &format!("{} {matches}", self.text("Data rule")),
+                                    Tone::Warning,
+                                );
+                            }
+                        },
+                    );
+                },
+            );
+        });
     }
 }

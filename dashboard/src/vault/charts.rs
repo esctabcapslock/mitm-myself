@@ -65,16 +65,23 @@ impl Vault {
     }
 
     pub(super) fn charts_ui(&mut self, ui: &mut egui::Ui) {
-        let count = |value: &str| value.parse::<u64>().unwrap_or(0);
-        let packets = self
-            .monitoring
-            .as_ref()
-            .and_then(|state| state.packets.as_ref());
         let Some(history) = &self.history else { return };
         let Some(activity) = &history.activity else {
             ui.label(self.text("No activity recorded."));
             return;
         };
+        let packets = self
+            .monitoring
+            .as_ref()
+            .and_then(|state| state.packets.as_ref());
+        self.summary_card(ui, activity, packets);
+        self.rate_charts(ui, activity);
+        let by_size = self.apps_by_size;
+        self.apps_by_size = self.ranking_cards(ui, history, activity, by_size);
+        self.packet_rankings(ui, packets);
+    }
+
+    fn summary_card(&self, ui: &mut egui::Ui, activity: &Activity, packets: Option<&Packets>) {
         let muted = theme::palette(ui).muted;
         let (total, inspected, blocked) = activity
             .totals
@@ -128,7 +135,9 @@ impl Vault {
             }
         });
         ui.add_space(GAP);
+    }
 
+    fn rate_charts(&self, ui: &mut egui::Ui, activity: &Activity) {
         let live_start = activity.live_end.parse::<i64>().unwrap_or(0) - 300;
         let mut live = [0.0_f64; 60];
         for (time, value) in &activity.live {
@@ -196,7 +205,16 @@ impl Vault {
                 );
             },
         );
+    }
 
+    /// The ranking cards. Returns whether apps are ranked by size.
+    fn ranking_cards(
+        &self,
+        ui: &mut egui::Ui,
+        history: &Snapshot,
+        activity: &Activity,
+        mut by_size: bool,
+    ) -> bool {
         let rows = |rows: &[(String, String)], name: &dyn Fn(&str) -> String| {
             rows.iter()
                 .map(|(k, v)| (name(k), count(v)))
@@ -204,7 +222,6 @@ impl Vault {
         };
         let same = |k: &str| k.to_owned();
         let app = |k: &str| history.app_name(k).to_owned();
-        let mut by_size = self.apps_by_size;
         components::two_columns(
             ui,
             |ui| {
@@ -239,7 +256,6 @@ impl Vault {
                 );
             },
         );
-        self.apps_by_size = by_size;
         components::two_columns(
             ui,
             |ui| {
@@ -257,6 +273,10 @@ impl Vault {
                 );
             },
         );
+        by_size
+    }
+
+    fn packet_rankings(&self, ui: &mut egui::Ui, packets: Option<&Packets>) {
         if let Some(totals) = packets.filter(|p| !p.ip_families.is_empty()) {
             let sorted = |groups: &HashMap<String, u64>, name: &dyn Fn(&str) -> String| {
                 let mut rows: Vec<_> = groups.iter().map(|(k, v)| (name(k), *v)).collect();
@@ -282,4 +302,8 @@ impl Vault {
             );
         }
     }
+}
+
+fn count(value: &str) -> u64 {
+    value.parse().unwrap_or(0)
 }

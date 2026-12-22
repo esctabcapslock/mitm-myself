@@ -28,30 +28,17 @@ struct Labels {
 
 impl Labels {
     fn new(korean: bool) -> Self {
-        if korean {
-            Self {
-                activity: "네트워크 활동",
-                received: "받기",
-                sent: "보내기",
-                recent: "최근 인터페이스 처리량",
-                waiting: "인터페이스 데이터 수집 중…",
-                unavailable: "인터페이스 카운터를 읽을 수 없습니다. 다시 시도 중…",
-                chart: "인터페이스 처리량 변화 그래프",
-                ago: "1분 전",
-                now: "지금",
-            }
-        } else {
-            Self {
-                activity: "Network Activity",
-                received: "Received",
-                sent: "Sent",
-                recent: "Recent interface throughput",
-                waiting: "Collecting interface data…",
-                unavailable: "Could not read interface counters. Retrying…",
-                chart: "Interface throughput over recent samples",
-                ago: "1 min ago",
-                now: "Now",
-            }
+        let text = |english: &'static str| ui::i18n::translate(korean, english);
+        Self {
+            activity: text("Network Activity"),
+            received: text("Received"),
+            sent: text("Sent"),
+            recent: text("Recent interface throughput"),
+            waiting: text("Collecting interface data…"),
+            unavailable: text("Could not read interface counters. Retrying…"),
+            chart: text("Interface throughput over recent samples"),
+            ago: text("1 min ago"),
+            now: text("Now"),
         }
     }
 }
@@ -356,11 +343,7 @@ impl eframe::App for Dashboard {
                         format!(
                             "{} {} {error}",
                             egui_phosphor::regular::WARNING,
-                            if self.korean {
-                                "보관함을 사용할 수 없습니다:"
-                            } else {
-                                "Vault unavailable:"
-                            }
+                            ui::i18n::translate(self.korean, "Vault unavailable:")
                         ),
                     );
                 }

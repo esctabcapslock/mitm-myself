@@ -81,8 +81,26 @@ impl Vault {
         let free = !state.busy && !self.inspection_pending;
         let mut next = None;
         let trusted = has && trust == "trusted";
-        let muted = theme::palette(ui).muted;
-        if !trusted {
+        self.setup_steps_ui(ui, has, &trust, free, &mut next);
+        self.switch_ui(ui, trusted, enabled, free, &mut next);
+        self.certificate_card_ui(ui, has, trusted, free, &mut next);
+        self.command_line_ui(ui, has, free, &mut next);
+        self.excluded_apps_ui(ui, free, dirty, &mut next);
+        self.certificate_dialog_ui(ui, &mut next);
+        if let Some((operation, payload)) = next {
+            self.send(operation, &payload);
+        }
+    }
+
+    fn setup_steps_ui(
+        &self,
+        ui: &mut egui::Ui,
+        has: bool,
+        trust: &str,
+        free: bool,
+        next: &mut Option<(Operation, Vec<u8>)>,
+    ) {
+        if !(has && trust == "trusted") {
             // Step 1: create the certificate.
             self.step_ui(
                 ui,
@@ -99,12 +117,12 @@ impl Vault {
                         )
                         .clicked()
                     {
-                        next = Some((Operation::SetUpCertificate, vec![]));
+                        *next = Some((Operation::SetUpCertificate, vec![]));
                     }
                 },
             );
             // Step 2: trust it in macOS.
-            let (state, detail) = match (has, trust.as_str()) {
+            let (state, detail) = match (has, trust) {
                 (false, _) => (
                     StepState::Waiting,
                     self.text("Available after the certificate is created."),
@@ -145,7 +163,7 @@ impl Vault {
                     )
                     .clicked()
                     {
-                        next = Some((Operation::SetUpCertificate, vec![]));
+                        *next = Some((Operation::SetUpCertificate, vec![]));
                     }
                 } else if components::primary_button(
                     ui,
@@ -155,10 +173,20 @@ impl Vault {
                 )
                 .clicked()
                 {
-                    next = Some((Operation::TrustCertificate, vec![]));
+                    *next = Some((Operation::TrustCertificate, vec![]));
                 }
             });
         }
+    }
+
+    fn switch_ui(
+        &self,
+        ui: &mut egui::Ui,
+        trusted: bool,
+        enabled: bool,
+        free: bool,
+        next: &mut Option<(Operation, Vec<u8>)>,
+    ) {
         // Step 3: turn inspection on. Once trusted, a switch stays visible so it can be changed anytime.
         if trusted {
             let colors = theme::palette(ui);
@@ -172,7 +200,7 @@ impl Vault {
                     ui.add_enabled_ui(free, |ui| {
                         let items = [(true, self.text("On")), (false, self.text("Off"))];
                         if let Some(value) = components::segmented(ui, enabled, &items) {
-                            next = Some((Operation::SetInspection, vec![u8::from(value)]));
+                            *next = Some((Operation::SetInspection, vec![u8::from(value)]));
                         }
                     });
                 });
@@ -196,6 +224,17 @@ impl Vault {
                 |_| {},
             );
         }
+    }
+
+    fn certificate_card_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        has: bool,
+        trusted: bool,
+        free: bool,
+        next: &mut Option<(Operation, Vec<u8>)>,
+    ) {
+        let muted = theme::palette(ui).muted;
         if has {
             components::card(ui, |ui| {
                 components::section(ui, self.text("Local certificate"));
@@ -214,7 +253,7 @@ impl Vault {
                         )
                         .clicked()
                     {
-                        next = Some((Operation::ExportCertificate, vec![]));
+                        *next = Some((Operation::ExportCertificate, vec![]));
                     }
                     if ui
                         .add_enabled(
@@ -237,11 +276,30 @@ impl Vault {
                 });
             });
         }
+    }
+
+    fn command_line_ui(
+        &self,
+        ui: &mut egui::Ui,
+        has: bool,
+        free: bool,
+        next: &mut Option<(Operation, Vec<u8>)>,
+    ) {
         if has {
             ui.add_space(GAP_LARGE);
-            self.cli_certificates_ui(ui, free, &mut next);
-            self.failed_apps_ui(ui, free, &mut next);
+            self.cli_certificates_ui(ui, free, next);
+            self.failed_apps_ui(ui, free, next);
         }
+    }
+
+    fn excluded_apps_ui(
+        &self,
+        ui: &mut egui::Ui,
+        free: bool,
+        dirty: bool,
+        next: &mut Option<(Operation, Vec<u8>)>,
+    ) {
+        let muted = theme::palette(ui).muted;
         ui.add_space(GAP_LARGE);
         components::section(ui, self.text("Excluded Apps"));
         ui.label(
@@ -263,7 +321,7 @@ impl Vault {
                     .on_hover_text(&app.name)
                     .clicked()
                 {
-                    next = Some((Operation::RemoveApp, app.id.clone().into_bytes()));
+                    *next = Some((Operation::RemoveApp, app.id.clone().into_bytes()));
                 }
             });
         }
@@ -275,7 +333,7 @@ impl Vault {
                 )
                 .clicked()
             {
-                next = Some((Operation::ChooseApps, vec![]));
+                *next = Some((Operation::ChooseApps, vec![]));
             }
             if ui
                 .add_enabled(
@@ -284,7 +342,7 @@ impl Vault {
                 )
                 .clicked()
             {
-                next = Some((Operation::SaveApps, vec![]));
+                *next = Some((Operation::SaveApps, vec![]));
             }
         });
         if let Some(state) = self.inspection.as_ref() {
@@ -297,6 +355,13 @@ impl Vault {
                 ui.label(&state.status);
             });
         }
+    }
+
+    fn certificate_dialog_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        next: &mut Option<(Operation, Vec<u8>)>,
+    ) {
         if let Some(operation) = self.confirm_certificate {
             let remove = matches!(operation, Operation::RemoveCertificate);
             let modal = components::dialog(
@@ -327,11 +392,8 @@ impl Vault {
                 self.confirm_certificate = None;
             }
             if confirm {
-                next = Some((operation, vec![]));
+                *next = Some((operation, vec![]));
             }
-        }
-        if let Some((operation, payload)) = next {
-            self.send(operation, &payload);
         }
     }
 
