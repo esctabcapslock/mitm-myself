@@ -1,5 +1,6 @@
 use crate::ui::{components, theme};
 use eframe::egui;
+use egui_phosphor::regular as icons;
 use std::{cell::OnceCell, fmt::Write as _};
 
 const BINARY_PREFIX: &str = "\n[binary body: hex]\n";
@@ -96,9 +97,46 @@ impl Preview {
         self.request.is_empty()
     }
 
+    /// The request viewer, with a button that opens the same view in a large overlay.
     pub fn show(&self, ui: &mut egui::Ui, id: u64, text: impl Fn(&'static str) -> &'static str) {
+        // Not tied to the surrounding layout, so the inline and large views share settings.
+        let state_id = egui::Id::unique(("request-preview", id));
+        let mut state = ui
+            .data(|data| data.get_temp::<ViewState>(state_id))
+            .unwrap_or_default();
+        self.viewer(ui, state_id, &mut state, &text, 360.0, false);
+        if state.large {
+            let screen = ui.ctx().content_rect();
+            let mut close = false;
+            let modal = egui::Modal::new(state_id.with("large")).show(ui.ctx(), |ui| {
+                ui.set_width((screen.width() * 0.9).max(320.0));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(text("Request")).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close =
+                            components::icon_button(ui, true, icons::X, text("Close large view"));
+                    });
+                });
+                let height = (screen.height() * 0.9 - 140.0).max(200.0);
+                self.viewer(ui, state_id, &mut state, &text, height, true);
+            });
+            if close || modal.should_close() {
+                state.large = false;
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(state_id, state));
+    }
+
+    fn viewer(
+        &self,
+        ui: &mut egui::Ui,
+        state_id: egui::Id,
+        state: &mut ViewState,
+        text: &impl Fn(&'static str) -> &'static str,
+        max_height: f32,
+        large: bool,
+    ) {
         let colors = theme::palette(ui);
-        let view_id = ui.scope_id().with(("request-preview", id));
         let bytes = self.binary.as_deref().unwrap_or_else(|| {
             let body = &self.request[self.body_start..];
             body.strip_suffix(TRUNCATED).unwrap_or(body).as_bytes()
@@ -108,9 +146,7 @@ impl Preview {
         } else {
             Mode::Raw
         };
-        let mut mode = ui
-            .data(|data| data.get_temp::<Mode>(view_id))
-            .unwrap_or(default);
+        let mut mode = state.mode.unwrap_or(default);
         let mut modes = vec![(Mode::Raw, text("Raw"))];
         if self.formatted.is_some() {
             modes.push((Mode::Formatted, text("Formatted")));
@@ -123,6 +159,8 @@ impl Preview {
         ui.horizontal_wrapped(|ui| {
             if let Some(selected) = components::segmented(ui, mode, &modes) {
                 mode = selected;
+                state.current = 0;
+                state.reveal = true;
             }
             if let Some(formatted) = &self.formatted {
                 ui.menu_button(text("Copy"), |ui| {
@@ -138,81 +176,271 @@ impl Preview {
             } else if ui.button(text("Copy request")).clicked() {
                 ui.ctx().copy_text(self.request.clone());
             }
+            ui.separator();
+            if components::icon_button(
+                ui,
+                state.zoom > ZOOM_MIN,
+                icons::MINUS,
+                text("Smaller text"),
+            ) {
+                state.zoom -= 1;
+            }
+            if components::icon_button(ui, state.zoom < ZOOM_MAX, icons::PLUS, text("Larger text"))
+            {
+                state.zoom += 1;
+            }
+            if !large
+                && components::icon_button(ui, true, icons::ARROWS_OUT, text("Open large view"))
+            {
+                state.large = true;
+            }
         });
-        ui.data_mut(|data| data.insert_temp(view_id, mode));
+        state.mode = Some(mode);
+
+        let content: &str = match (mode, &self.formatted) {
+            (Mode::Formatted, Some(formatted)) => formatted,
+            (Mode::Hex, _) => self.hex.get_or_init(|| hex_dump(bytes)),
+            (Mode::Wrapped, _) => &self.request[self.body_start..],
+            _ => &self.request,
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(icons::MAGNIFYING_GLASS).color(colors.muted));
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .hint_text(text("Find"))
+                    .desired_width(220.0),
+            );
+            if field.changed() {
+                state.current = 0;
+                state.reveal = true;
+            }
+            let count = find(content, &state.query).len();
+            let step = |state: &mut ViewState, forward: bool| {
+                if count > 0 {
+                    state.current = if forward {
+                        (state.current + 1) % count
+                    } else {
+                        (state.current + count - 1) % count
+                    };
+                    state.reveal = true;
+                }
+            };
+            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                step(state, !ui.input(|input| input.modifiers.shift));
+                field.request_focus();
+            }
+            if components::icon_button(ui, count > 0, icons::CARET_UP, text("Previous match")) {
+                step(state, false);
+            }
+            if components::icon_button(ui, count > 0, icons::CARET_DOWN, text("Next match")) {
+                step(state, true);
+            }
+            // Fixed width, so the row does not shift as the count changes.
+            ui.allocate_ui(egui::vec2(96.0, ui.spacing().interact_size.y), |ui| {
+                let status = match count {
+                    _ if state.query.is_empty() => String::new(),
+                    0 => text("No matches").to_owned(),
+                    count => format!("{}/{count}", state.current.min(count - 1) + 1),
+                };
+                ui.label(egui::RichText::new(status).small().color(colors.muted));
+            });
+        });
+        let matches = find(content, &state.query);
+        state.current = state.current.min(matches.len().saturating_sub(1));
+
         ui.add_space(4.0);
+        let wrap = mode == Mode::Wrapped;
+        // Hex rows carry their own offsets, and wrapped lines would not line up with numbers.
+        let gutter = !wrap && mode != Mode::Hex;
+        let font = egui::FontId::monospace(13.0 * (1.0 + f32::from(state.zoom) * 0.125));
+        let segments: &[(std::ops::Range<usize>, Token)] = if mode == Mode::Formatted {
+            &self.segments
+        } else {
+            &[]
+        };
         egui::Frame::new()
             .fill(colors.bg)
             .stroke(egui::Stroke::new(1.0, colors.border))
             .corner_radius(theme::RADIUS_SMALL)
-            .inner_margin(10)
+            .inner_margin(8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::new([mode != Mode::Wrapped, true])
-                    .id_salt((view_id, mode as u8))
+                egui::ScrollArea::new([!wrap, true])
+                    .id_salt((state_id, mode as u8, large))
                     .min_scrolled_height(120.0)
-                    .max_height(360.0)
+                    .max_height(max_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        let label = match (mode, &self.formatted) {
-                            (Mode::Formatted, Some(formatted)) => {
-                                egui::Label::new(self.highlight(ui, formatted))
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if gutter {
+                                let lines = content.split('\n').count();
+                                let width = lines.to_string().len();
+                                let numbers = (1..=lines)
+                                    .map(|line| format!("{line:>width$}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(numbers)
+                                            .font(font.clone())
+                                            .color(colors.muted),
+                                    )
+                                    .selectable(false),
+                                );
                             }
-                            (Mode::Hex, _) => egui::Label::new(
-                                egui::RichText::new(self.hex.get_or_init(|| hex_dump(bytes)))
-                                    .monospace(),
-                            ),
-                            (Mode::Wrapped, _) => egui::Label::new(
-                                egui::RichText::new(&self.request[self.body_start..]).monospace(),
-                            )
-                            .wrap(),
-                            _ => egui::Label::new(egui::RichText::new(&self.request).monospace()),
-                        };
-                        let label = if mode == Mode::Wrapped {
-                            label
-                        } else {
-                            label.extend()
-                        };
-                        ui.add(label.selectable(true));
+                            let current = state.current;
+                            let mut layouter =
+                                |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                                    let mut job = highlight(
+                                        ui,
+                                        buffer.as_str(),
+                                        segments,
+                                        &matches,
+                                        current,
+                                        &font,
+                                    );
+                                    job.wrap.max_width =
+                                        if wrap { wrap_width } else { f32::INFINITY };
+                                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                                };
+                            let mut readonly = content;
+                            let output = egui::TextEdit::multiline(&mut readonly)
+                                .code_editor()
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .desired_rows(1)
+                                .desired_width(if wrap {
+                                    ui.available_width()
+                                } else {
+                                    f32::INFINITY
+                                })
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            if std::mem::take(&mut state.reveal) {
+                                if let Some(found) = matches.get(state.current) {
+                                    let cursor = egui::text::CCursor::new(
+                                        content[..found.start].chars().count(),
+                                    );
+                                    let rect = output
+                                        .galley
+                                        .pos_from_cursor(cursor)
+                                        .translate(output.galley_pos.to_vec2());
+                                    ui.scroll_to_rect(rect.expand(24.0), Some(egui::Align::Center));
+                                }
+                            }
+                        });
                     });
             });
         if self.truncated && mode == Mode::Hex {
             ui.label(text("Preview truncated."));
         }
     }
+}
 
-    fn highlight(&self, ui: &egui::Ui, formatted: &str) -> egui::text::LayoutJob {
-        let colors = theme::palette(ui);
-        let font = egui::TextStyle::Monospace.resolve(ui.style());
-        let mut job = egui::text::LayoutJob::default();
-        let mut end = 0;
-        let mut append = |text: &str, color| {
-            job.append(
-                text,
-                0.0,
-                egui::TextFormat {
-                    font_id: font.clone(),
-                    color,
-                    ..Default::default()
-                },
-            );
-        };
-        for (range, token) in &self.segments {
-            append(&formatted[end..range.start], colors.text);
-            let color = match token {
-                Token::Key if ui.visuals().dark_mode => colors.series[1],
-                Token::Key => egui::Color32::from_rgb(25, 83, 153),
-                Token::String => colors.good,
-                Token::Number => colors.series[3],
-                Token::Literal => colors.critical,
-                Token::Punctuation => colors.text,
-            };
-            append(&formatted[range.clone()], color);
-            end = range.end;
-        }
-        append(&formatted[end..], colors.text);
-        job
+const ZOOM_MIN: i8 = -2;
+const ZOOM_MAX: i8 = 8;
+/// More matches than this are not highlighted, to keep the view responsive.
+const MAX_MATCHES: usize = 10_000;
+
+/// Per-request viewer settings kept between frames.
+#[derive(Clone, Default)]
+struct ViewState {
+    mode: Option<Mode>,
+    query: String,
+    current: usize,
+    /// Text size steps of 12.5% from the default.
+    zoom: i8,
+    large: bool,
+    /// Scroll the current match into view on the next frame.
+    reveal: bool,
+}
+
+/// Byte ranges of `query` in `content`, ignoring ASCII case.
+fn find(content: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
     }
+    // ASCII lowercasing keeps byte offsets, so ranges stay on character boundaries.
+    let haystack = content.to_ascii_lowercase();
+    let needle = query.to_ascii_lowercase();
+    haystack
+        .match_indices(&needle)
+        .take(MAX_MATCHES)
+        .map(|(start, found)| start..start + found.len())
+        .collect()
+}
+
+/// Colors tokens and marks matches; the current match is marked more strongly.
+fn highlight(
+    ui: &egui::Ui,
+    content: &str,
+    segments: &[(std::ops::Range<usize>, Token)],
+    matches: &[std::ops::Range<usize>],
+    current: usize,
+    font: &egui::FontId,
+) -> egui::text::LayoutJob {
+    let colors = theme::palette(ui);
+    let color = |token: Token| match token {
+        Token::Key if ui.visuals().dark_mode => colors.series[1],
+        Token::Key => egui::Color32::from_rgb(25, 83, 153),
+        Token::String => colors.good,
+        Token::Number => colors.series[3],
+        Token::Literal => colors.critical,
+        Token::Punctuation => colors.text,
+    };
+    // Spans that cover the whole text, in order.
+    let mut spans = Vec::new();
+    let mut end = 0;
+    for (range, token) in segments
+        .iter()
+        .filter(|(range, _)| range.end <= content.len())
+    {
+        if range.start > end {
+            spans.push((end..range.start, colors.text));
+        }
+        spans.push((range.clone(), color(*token)));
+        end = range.end;
+    }
+    spans.push((end..content.len(), colors.text));
+
+    let mut cuts: Vec<usize> = spans
+        .iter()
+        .map(|(range, _)| range.start)
+        .chain(matches.iter().flat_map(|found| [found.start, found.end]))
+        .chain([0, content.len()])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut job = egui::text::LayoutJob::default();
+    let (mut span, mut found) = (0, 0);
+    for pair in cuts.windows(2) {
+        let (start, stop) = (pair[0], pair[1]);
+        while spans[span].0.end <= start && span + 1 < spans.len() {
+            span += 1;
+        }
+        while found < matches.len() && matches[found].end <= start {
+            found += 1;
+        }
+        let background = match matches.get(found) {
+            Some(range) if range.start <= start && found == current => {
+                colors.warning.gamma_multiply(0.7)
+            }
+            Some(range) if range.start <= start => colors.warning.gamma_multiply(0.3),
+            _ => egui::Color32::TRANSPARENT,
+        };
+        job.append(
+            &content[start..stop],
+            0.0,
+            egui::text::TextFormat {
+                font_id: font.clone(),
+                color: spans[span].1,
+                background,
+                ..Default::default()
+            },
+        );
+    }
+    job
 }
 
 fn format_source(mime: &str, body: &str) -> Option<String> {
@@ -245,10 +473,12 @@ fn decode_hex(encoded: &str) -> Option<Vec<u8>> {
     }
     encoded
         .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let high = char::from(pair[0]).to_digit(16)?;
-            let low = char::from(pair[1]).to_digit(16)?;
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[high, low]| {
+            let high = char::from(high).to_digit(16)?;
+            let low = char::from(low).to_digit(16)?;
             Some((high * 16 + low) as u8)
         })
         .collect()

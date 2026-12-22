@@ -69,6 +69,12 @@ fn configure(context: &egui::Context) {
             .insert("korean".into(), egui::FontData::from_owned(bytes).into());
         regular.push("korean".into());
         bold.push("korean".into());
+        // Request previews use the monospace family, so it needs the fallback too.
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("korean".into());
     }
     fonts
         .families
