@@ -109,7 +109,16 @@ func config(_ fd: Int32, blocked: [String]?, inspected: [String]?, exceptions: [
     usleep(200_000)
 }
 
-struct Event: Decodable { let app, host, ip, action: String }
+struct Event: Decodable { let app, host, ip, action: String; let up, down: UInt64? }
+
+/// Next flow event on the control socket. Usage and detail reports follow a flow and are skipped here.
+func nextFlowEvent(_ fd: Int32) -> (message: (payload: Data, descriptor: Int32?), event: Event) {
+    while true {
+        let message = receiveMessage(on: fd)!
+        let event = try! JSONDecoder().decode(Event.self, from: message.payload)
+        if event.action != "usage", event.action != "detail" { return (message, event) }
+    }
+}
 
 let socketPath = NSTemporaryDirectory() + "mmh-\(getpid()).sock", configDir = "\(dir)/config"
 try? FileManager.default.removeItem(atPath: configDir)
@@ -148,14 +157,17 @@ close(c)
 message = receiveMessage(on: control)!
 event = try! JSONDecoder().decode(Event.self, from: message.payload)
 check(event.action == "passed" && event.host == "allowed.example.net", "passed event reports the server name")
+message = receiveMessage(on: control)!
+event = try! JSONDecoder().decode(Event.self, from: message.payload)
+check(event.action == "usage" && event.app == "org.test.client" && event.up == UInt64(allowed.count) && event.down == UInt64(allowed.count),
+      "usage event reports the bytes moved in each direction")
 
 // D: an empty exception list includes all eligible apps -> the client socket is handed over with the ClientHello unread.
 config(control, blocked: nil, inspected: [], exceptions: [])
 c = tcpConnect(helper.port)
 let relay = load("relay")
 send(c, relay)
-message = receiveMessage(on: control)!
-event = try! JSONDecoder().decode(Event.self, from: message.payload)
+(message, event) = nextFlowEvent(control)
 check(event.action == "relay" && event.host == "relay.example.net" && message.descriptor != nil, "relay event carries a descriptor")
 let handed = message.descriptor!
 var timeout = timeval(tv_sec: 3, tv_usec: 0)
@@ -170,8 +182,7 @@ c = tcpConnect(helper.port)
 send(c, Data("GET / HTTP/1.1\r\n\r\n".utf8))
 check(readAll(c, count: 18) == Data("GET / HTTP/1.1\r\n\r\n".utf8), "flow without a server name is passed through")
 close(c)
-message = receiveMessage(on: control)!
-event = try! JSONDecoder().decode(Event.self, from: message.payload)
+(message, event) = nextFlowEvent(control)
 check(event.action == "passed" && event.host.isEmpty, "no server name is reported as passed")
 
 // F: losing the dashboard stops inspection and allows a new connection through.
@@ -182,8 +193,7 @@ check(readAll(c, count: relay.count) == relay, "new TLS flow passes through afte
 close(c)
 control = controlConnect(socketPath)
 setsockopt(control, SOL_SOCKET, SO_RCVTIMEO, &controlTimeout, socklen_t(MemoryLayout<timeval>.size))
-message = receiveMessage(on: control)!
-event = try! JSONDecoder().decode(Event.self, from: message.payload)
+(message, event) = nextFlowEvent(control)
 check(event.action == "passed", "reconnected dashboard receives the passed event")
 
 // G: invalid config is ignored; blocklist survives a restart without the dashboard.

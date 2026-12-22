@@ -105,7 +105,19 @@ impl Vault {
         for sql in ["PRAGMA temp_store=MEMORY","PRAGMA journal_mode=DELETE","PRAGMA cache_size=-512","PRAGMA secure_delete=ON","PRAGMA max_page_count=12288",
           "CREATE TABLE IF NOT EXISTS prefs(k TEXT PRIMARY KEY,v TEXT NOT NULL)",
           "CREATE TABLE IF NOT EXISTS flows(id INTEGER PRIMARY KEY,at INTEGER NOT NULL, app TEXT NOT NULL,host TEXT,ip TEXT,proto TEXT,listed INTEGER,state TEXT,hits INTEGER,body TEXT)",
+          "CREATE TABLE IF NOT EXISTS usage(hour INTEGER NOT NULL,app TEXT NOT NULL,up INTEGER NOT NULL,down INTEGER NOT NULL,PRIMARY KEY(hour,app))",
           "CREATE TRIGGER IF NOT EXISTS trim AFTER INSERT ON flows BEGIN DELETE FROM flows WHERE id<=NEW.id-4096; END"] { self.query(sql,&[])?; }
+        for column in ["detail", "process"] {
+            if self
+                .query(
+                    "SELECT 1 FROM pragma_table_info('flows') WHERE name=?",
+                    &[column],
+                )?
+                .is_empty()
+            {
+                self.query(&format!("ALTER TABLE flows ADD COLUMN {column} TEXT"), &[])?;
+            }
+        }
         if let Some(source) = self
             .query("SELECT v FROM prefs WHERE k='domains'", &[])?
             .first()
@@ -133,8 +145,9 @@ impl Vault {
         let now = Instant::now();
         if now >= self.next_expiry {
             self.query("DELETE FROM flows WHERE at < unixepoch()-604800", &[])?;
+            self.query("DELETE FROM usage WHERE hour < unixepoch()-604800", &[])?;
             self.query(
-                "UPDATE flows SET body=NULL WHERE body IS NOT NULL AND at < unixepoch()-3600",
+                "UPDATE flows SET body=NULL WHERE body IS NOT NULL AND at < unixepoch()-600",
                 &[],
             )?;
             self.next_expiry = now + Duration::from_secs(60);
@@ -142,16 +155,17 @@ impl Vault {
         Ok(())
     }
 
-    fn record(&self, fields: [&str; 5], hits: Option<u32>) -> Result<(), ()> {
-        let state = if hits.is_some() {
-            "inspected"
-        } else {
-            "observed"
-        };
-        self.record_state(fields, hits, state)
-    }
-
-    fn record_state(&self, fields: [&str; 5], hits: Option<u32>, state: &str) -> Result<(), ()> {
+    /// Records one connection. `detail` names the protocol and TLS session; `body` is the
+    /// redacted request kept for ten minutes.
+    fn record_flow(
+        &self,
+        fields: [&str; 5],
+        hits: Option<u32>,
+        state: &str,
+        detail: Option<&str>,
+        body: Option<&str>,
+        process: &str,
+    ) -> Result<i64, ()> {
         let [app, host, ip, proto, listed] = fields;
         if app.len() > 512
             || host.len() > 253
@@ -166,9 +180,34 @@ impl Vault {
         } else {
             listed
         };
+        if detail.is_some_and(|text| text.len() > 200)
+            || body.is_some_and(|text| text.len() > 70_000)
+        {
+            return Err(());
+        }
+        let hits = hits.unwrap_or(0).to_string();
         self.query(
-            "INSERT INTO flows(at,app,host,ip,proto,listed,state,hits) VALUES(unixepoch(),?,?,?,?,?,?,?)",
-            &[app, host, ip, proto, listed, state, &hits.unwrap_or(0).to_string()],
+            "INSERT INTO flows(at,app,host,ip,proto,listed,state,hits,detail,body,process) VALUES(unixepoch(),?,?,?,?,?,?,?,nullif(?,''),nullif(?,''),nullif(?,''))",
+            &[app, host, ip, proto, listed, state, &hits, detail.unwrap_or(""), body.unwrap_or(""),
+              if process.len() <= 8192 { process } else { "" }],
+        )?;
+        self.query("SELECT last_insert_rowid()", &[])?
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|id| id.parse().ok())
+            .ok_or(())
+    }
+
+    /// Adds bytes to the app's total for the current hour. Each side is capped so a bad
+    /// value cannot skew totals.
+    fn record_usage(&self, app: &str, up: u64, down: u64) -> Result<(), ()> {
+        if app.is_empty() || app.len() > 512 || up > 1 << 40 || down > 1 << 40 {
+            return Err(());
+        }
+        self.query(
+            "INSERT INTO usage VALUES(unixepoch()/3600*3600,?,?,?) \
+             ON CONFLICT(hour,app) DO UPDATE SET up=up+excluded.up,down=down+excluded.down",
+            &[app, &up.to_string(), &down.to_string()],
         )?;
         Ok(())
     }
@@ -195,12 +234,18 @@ impl Vault {
             ..crate::Engine::default()
         };
         Ok(HttpsExchange {
+            process: String::new(),
             app,
             host,
             port,
             ready: Some((identity, inspection)),
             observed: None,
             transport: "TCP",
+            usage: (0, 0),
+            detail: None,
+            body: None,
+            failure: None,
+            origin_ip: None,
         })
     }
 
@@ -321,15 +366,20 @@ impl Vault {
                 } else {
                     None
                 };
-                match name {
-                    "recordInspectionFailed" => {
-                        self.record_state(fields, None, "inspectionFailed")?
-                    }
-                    "record" if v.get("tls").and_then(|value| value.as_str()) == Some("1") => {
-                        self.record_state(fields, None, "tls")?;
-                    }
-                    _ => self.record(fields, hits)?,
-                }
+                let state = match name {
+                    "recordInspectionFailed" => "inspectionFailed",
+                    "recordInspected" => "inspected",
+                    _ if v.get("tls").and_then(|value| value.as_str()) == Some("1") => "tls",
+                    _ => "observed",
+                };
+                self.record_flow(
+                    fields,
+                    hits,
+                    state,
+                    None,
+                    None,
+                    v.get("process").and_then(Value::as_str).unwrap_or(""),
+                )?;
                 Ok(json!(true))
             }
             "recordBlocked" => {
@@ -340,16 +390,69 @@ impl Vault {
                     field("proto")?,
                     field("listed")?,
                 ];
-                self.record_state(fields, None, "blocked")?;
+                self.record_flow(
+                    fields,
+                    None,
+                    "blocked",
+                    None,
+                    None,
+                    v.get("process").and_then(Value::as_str).unwrap_or(""),
+                )?;
+                Ok(json!(true))
+            }
+            "recordUsage" => {
+                let count = |key: &str| field(key)?.parse::<u64>().map_err(|_| ());
+                self.record_usage(field("app")?, count("up")?, count("down")?)?;
+                Ok(json!(true))
+            }
+            "flowBody" => {
+                let id: u64 = field("id")?.parse().map_err(|_| ())?;
+                Ok(json!(self
+                    .query(
+                        "SELECT body FROM flows WHERE id=? AND body IS NOT NULL",
+                        &[&id.to_string()]
+                    )?
+                    .first()
+                    .and_then(|row| row.first())))
+            }
+            "blockDomain" => {
+                let domain = field("domain")?;
+                if domain.len() > 253 || domain.chars().any(char::is_whitespace) {
+                    return Err(());
+                }
+                let current = self
+                    .query("SELECT v FROM prefs WHERE k='blocked_domains'", &[])?
+                    .first()
+                    .and_then(|row| row.first().cloned())
+                    .unwrap_or_default();
+                let list = crate::normalize_blocklist(&format!("{current}\n{domain}")).ok_or(())?;
+                self.query(
+                    "INSERT OR REPLACE INTO prefs VALUES('blocked_domains', ?)",
+                    &[&list],
+                )?;
+                Ok(json!(list))
+            }
+            "recordDetail" => {
+                // Names the TLS session of the newest matching flow that has no detail yet.
+                let detail = field("detail")?;
+                if detail.len() > 200 {
+                    return Err(());
+                }
+                self.query(
+                    "UPDATE flows SET detail=? WHERE id=(SELECT max(id) FROM flows \
+                     WHERE app=? AND host=? AND ip=? AND detail IS NULL AND state<>'inspected')",
+                    &[detail, field("app")?, field("host")?, field("ip")?],
+                )?;
                 Ok(json!(true))
             }
             "clearHistory" => {
                 self.query("DELETE FROM flows", &[])?;
+                self.query("DELETE FROM usage", &[])?;
                 Ok(json!(true))
             }
             "snapshot" => Ok(json!({
-                "recent":self.query("SELECT at,app,host,ip,proto,listed,state,hits,id FROM flows ORDER BY id DESC LIMIT 120",&[])?,
-                "stats":self.query("SELECT ip,proto,count(*) FROM flows GROUP BY ip,proto ORDER BY count(*) DESC LIMIT 120",&[])?,
+                "recent":self.query("SELECT at,app,host,ip,proto,listed,state,hits,id,coalesce(detail,''),body IS NOT NULL,coalesce(process,'') FROM flows WHERE app<>'org.mitmmyself.Vault' ORDER BY id DESC LIMIT 120",&[])?,
+                "stats":self.query("SELECT ip,proto,count(*) FROM flows WHERE app<>'org.mitmmyself.Vault' GROUP BY ip,proto ORDER BY count(*) DESC LIMIT 120",&[])?,
                 "activity":self.activity()?,
             })),
             _ => Err(()),
@@ -367,33 +470,53 @@ impl Vault {
         Ok(json!({
             "liveEnd": current,
             "hourStart": hour.to_string(),
-            "live": self.query("SELECT at/5*5,count(*) FROM flows WHERE at>=? AND at<? GROUP BY 1", &[&live_start, &current])?,
-            "hourly": self.query("SELECT at/3600*3600,count(*) FROM flows WHERE at>=? GROUP BY 1", &[&hourly_start])?,
-            "totals": self.query("SELECT count(*),count(CASE WHEN state='inspected' THEN 1 END),count(CASE WHEN state='blocked' THEN 1 END) FROM flows WHERE at>=?", &[&day_start])?,
+            "live": self.query("SELECT at/5*5,count(*) FROM flows WHERE at>=? AND at<? AND app<>'org.mitmmyself.Vault' GROUP BY 1", &[&live_start, &current])?,
+            "hourly": self.query("SELECT at/3600*3600,count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1", &[&hourly_start])?,
+            "totals": self.query("SELECT count(*),count(CASE WHEN state='inspected' THEN 1 END),count(CASE WHEN state='blocked' THEN 1 END) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault'", &[&day_start])?,
             "protocols": self.query("SELECT CASE
                 WHEN state='inspected' AND proto='UDP' THEN 'HTTP/3/UDP'
                 WHEN state='inspected' THEN 'HTTPS/' || proto
                 WHEN state IN ('tls','inspectionFailed') OR host<>'' THEN 'TLS/' || proto
-                ELSE proto END, count(*) FROM flows WHERE at>=? GROUP BY 1 ORDER BY 2 DESC,1", &[&day_start])?,
+                ELSE proto END, count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1", &[&day_start])?,
             "ipFamilies": self.query("SELECT CASE WHEN instr(ip,':')>0 THEN 'IPv6' ELSE 'IPv4' END, count(*)
-                FROM flows WHERE at>=? AND (instr(ip,':')>0 OR instr(ip,'.')>0) GROUP BY 1", &[&day_start])?,
-            "apps": self.query("SELECT app,count(*) FROM flows WHERE at>=? GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
-            "destinations": self.query("SELECT coalesce(nullif(host,''),ip),count(*) FROM flows WHERE at>=? GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
+                FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' AND (instr(ip,':')>0 OR instr(ip,'.')>0) GROUP BY 1", &[&day_start])?,
+            "apps": self.query("SELECT app,count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
+            "appBytes": self.query("SELECT app,sum(up+down) FROM usage WHERE hour>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&hourly_start])?,
+            "destinations": self.query("SELECT coalesce(nullif(host,''),ip),count(*) FROM flows WHERE at>=? AND app<>'org.mitmmyself.Vault' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 6", &[&day_start])?,
         }))
     }
 }
 
 pub struct HttpsExchange {
+    process: String,
     app: String,
     host: String,
     port: u16,
     ready: Option<(crate::certificate::Identity, crate::Engine)>,
     observed: Option<(String, Option<u32>)>,
     transport: &'static str,
+    /// Bytes sent to and received from the origin (TCP only; the helper counts HTTP/3).
+    usage: (u64, u64),
+    /// Protocol and TLS session, shown in the connection list.
+    detail: Option<String>,
+    /// Redacted request kept for ten minutes so it can be viewed.
+    body: Option<String>,
+    /// Why a relay stopped early, and the origin address once known.
+    failure: Option<String>,
+    origin_ip: Option<String>,
 }
 
+/// Called once the request is captured, so the connection shows up before its response ends.
+type RequestSeen = unsafe extern "C" fn(*mut c_void, *const c_char, i64, *const c_char);
+
 impl HttpsExchange {
-    fn relay(&mut self, client: TcpStream, origin: TcpStream, ca_bundle: Option<&CStr>) -> bool {
+    fn relay(
+        &mut self,
+        client: TcpStream,
+        origin: TcpStream,
+        ca_bundle: Option<&CStr>,
+        seen: Option<(RequestSeen, *mut c_void)>,
+    ) -> bool {
         let Some((identity, inspection)) = self.ready.take() else {
             return false;
         };
@@ -401,7 +524,8 @@ impl HttpsExchange {
             return false;
         };
         let ip = peer.ip().to_string();
-        crate::https::relay(
+        self.origin_ip = Some(ip.clone());
+        let result = crate::https::relay(
             client,
             origin,
             &self.host,
@@ -409,7 +533,24 @@ impl HttpsExchange {
             &identity,
             ca_bundle,
             |request| {
-                self.observed = Some((ip, inspection.hits(request)));
+                let hits = inspection.hits(request);
+                let preview = crate::https::redacted_preview(request);
+                if let Some((callback, context)) = seen {
+                    let text = |value: &str| CString::new(value.replace('\0', "\u{FFFD}")).ok();
+                    if let (Some(address), Some(body)) = (text(&ip), text(&preview)) {
+                        // SAFETY: the caller supplied a callback valid for this call.
+                        unsafe {
+                            callback(
+                                context,
+                                address.as_ptr(),
+                                hits.map_or(-1, i64::from),
+                                body.as_ptr(),
+                            );
+                        }
+                    }
+                }
+                self.observed = Some((ip, hits));
+                self.body = Some(preview);
                 let body = request
                     .windows(4)
                     .position(|window| window == b"\r\n\r\n")
@@ -418,8 +559,26 @@ impl HttpsExchange {
                     .replace(&request[body..])
                     .map_err(|_| std::io::Error::other("Replacement exceeds the request limit"))
             },
-        )
-        .is_ok()
+        );
+        match result {
+            Ok(transfer) => {
+                self.usage = (transfer.sent, transfer.received);
+                self.detail = Some(match transfer.tls {
+                    Some(tls) => format!("HTTP/1.1 · {tls}"),
+                    None => "HTTP/1.1".to_owned(),
+                });
+                true
+            }
+            Err(error) => {
+                let reason: String = error.to_string().chars().take(160).collect();
+                if self.observed.is_some() {
+                    // The request was inspected; the exchange stopped afterwards.
+                    self.detail = Some(format!("HTTP/1.1 · stopped: {reason}"));
+                }
+                self.failure = Some(reason);
+                false
+            }
+        }
     }
 
     fn relay_http3(
@@ -450,20 +609,68 @@ impl HttpsExchange {
                 }
             },
         );
+        self.origin_ip = Some(ip.to_string());
         if observed {
             self.observed = Some((ip.to_string(), Some(hits)));
+            self.detail = Some("HTTP/3 · QUIC · TLSv1.3".to_owned());
+        }
+        if let Err(error) = &result {
+            let reason: String = error.to_string().chars().take(160).collect();
+            if observed {
+                self.detail = Some(format!("HTTP/3 · stopped: {reason}"));
+            }
+            self.failure = Some(format!("HTTP/3: {reason}"));
         }
         result.is_ok()
     }
 
-    fn save(&mut self, vault: &mut Vault) -> Result<(), ()> {
+    fn save(&mut self, vault: &mut Vault, early_id: i64) -> Result<(), ()> {
+        if early_id >= 0 {
+            // The row was added when the request arrived; finish it with the outcome.
+            if let Some(detail) = &self.detail {
+                if detail.len() > 200 {
+                    return Err(());
+                }
+                vault.query(
+                    "UPDATE flows SET detail=nullif(?,'') WHERE id=?",
+                    &[detail, &early_id.to_string()],
+                )?;
+            }
+            if self.usage != (0, 0) {
+                vault.record_usage(&self.app, self.usage.0, self.usage.1)?;
+            }
+            return Ok(());
+        }
+        if self.observed.is_none() {
+            // A failed inspection is kept with its reason, so the list can explain it.
+            let (Some(reason), Some(ip)) = (&self.failure, &self.origin_ip) else {
+                return Err(());
+            };
+            vault.expire()?;
+            vault.record_flow(
+                [&self.app, &self.host, ip, self.transport, "0"],
+                None,
+                "inspectionFailed",
+                Some(reason),
+                self.body.as_deref(),
+                &self.process,
+            )?;
+            self.failure = None;
+            return Ok(());
+        }
         let (ip, hits) = self.observed.as_ref().ok_or(())?;
         vault.expire()?;
-        vault.record_state(
+        vault.record_flow(
             [&self.app, &self.host, ip, self.transport, "0"],
             *hits,
             "inspected",
+            self.detail.as_deref(),
+            self.body.as_deref(),
+            &self.process,
         )?;
+        if self.usage != (0, 0) {
+            vault.record_usage(&self.app, self.usage.0, self.usage.1)?;
+        }
         self.observed = None;
         Ok(())
     }
@@ -477,6 +684,7 @@ pub unsafe extern "C" fn vault_prepare_https(
     app: *const c_char,
     host: *const c_char,
     port: u16,
+    process: *const c_char,
 ) -> *mut HttpsExchange {
     if app.is_null() || host.is_null() {
         return ptr::null_mut();
@@ -486,20 +694,31 @@ pub unsafe extern "C" fn vault_prepare_https(
     };
     vault
         .prepare_https(app.to_owned(), host.to_owned(), port)
-        .map_or(ptr::null_mut(), |exchange| {
+        .map_or(ptr::null_mut(), |mut exchange| {
+            if !process.is_null() {
+                exchange.process = CStr::from_ptr(process)
+                    .to_str()
+                    .ok()
+                    .filter(|text| text.len() <= 8192)
+                    .unwrap_or("")
+                    .to_owned();
+            }
             Box::into_raw(Box::new(exchange))
         })
 }
 
 /// # Safety
 /// Pass an exclusive exchange and live connected TCP descriptors. A non-null CA bundle
-/// path must be NUL-terminated and must exclude the inspection CA.
+/// path must be NUL-terminated and must exclude the inspection CA. A callback, if given,
+/// must stay valid with its context until this call returns.
 #[no_mangle]
 pub unsafe extern "C" fn vault_relay_https(
     exchange: &mut HttpsExchange,
     client: c_int,
     origin: c_int,
     ca_bundle: *const c_char,
+    seen: Option<RequestSeen>,
+    context: *mut c_void,
 ) -> bool {
     if client < 0 || origin < 0 || client == origin {
         return false;
@@ -513,7 +732,56 @@ pub unsafe extern "C" fn vault_relay_https(
         return false;
     };
     let bundle = (!ca_bundle.is_null()).then(|| CStr::from_ptr(ca_bundle));
-    exchange.relay(client, origin, bundle)
+    exchange.relay(
+        client,
+        origin,
+        bundle,
+        seen.map(|callback| (callback, context)),
+    )
+}
+
+/// Adds the row for an inspected request as soon as it is captured. Returns its id, or -1.
+///
+/// # Safety
+/// Supply an exclusively borrowed vault and valid NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn vault_record_early(
+    vault: &mut Vault,
+    app: *const c_char,
+    host: *const c_char,
+    ip: *const c_char,
+    hits: i64,
+    body: *const c_char,
+    process: *const c_char,
+) -> i64 {
+    if app.is_null() || host.is_null() || ip.is_null() || body.is_null() {
+        return -1;
+    }
+    let (Ok(app), Ok(host), Ok(ip), Ok(body)) = (
+        CStr::from_ptr(app).to_str(),
+        CStr::from_ptr(host).to_str(),
+        CStr::from_ptr(ip).to_str(),
+        CStr::from_ptr(body).to_str(),
+    ) else {
+        return -1;
+    };
+    if vault.expire().is_err() {
+        return -1;
+    }
+    vault
+        .record_flow(
+            [app, host, ip, "TCP", "0"],
+            u32::try_from(hits).ok(),
+            "inspected",
+            Some("HTTP/1.1"),
+            Some(body),
+            if process.is_null() {
+                ""
+            } else {
+                CStr::from_ptr(process).to_str().unwrap_or("")
+            },
+        )
+        .unwrap_or(-1)
 }
 
 /// # Safety
@@ -564,8 +832,12 @@ pub unsafe extern "C" fn vault_relay_http3(
 /// # Safety
 /// Exclusively borrow both handles. The exchange must have completed its relay attempt.
 #[no_mangle]
-pub unsafe extern "C" fn vault_save_https(vault: &mut Vault, exchange: &mut HttpsExchange) -> bool {
-    exchange.save(vault).is_ok()
+pub unsafe extern "C" fn vault_save_https(
+    vault: &mut Vault,
+    exchange: &mut HttpsExchange,
+    early_id: i64,
+) -> bool {
+    exchange.save(vault, early_id).is_ok()
 }
 
 /// # Safety
@@ -677,12 +949,17 @@ mod tests {
             .command("saveRules", &json!({"rules": "synthetic-token=[0-9]+"}))
             .unwrap();
         let mut exchange = prepare(&vault).unwrap();
-        assert!(exchange.save(&mut vault).is_err());
+        assert!(exchange.save(&mut vault, -1).is_err());
 
         let (_, inspection) = exchange.ready.take().unwrap();
         exchange.observed = Some(("192.0.2.1".into(), inspection.hits(b"synthetic-token=42")));
-        exchange.save(&mut vault).unwrap();
-        assert!(exchange.save(&mut vault).is_err());
+        exchange.usage = (100, 900);
+        exchange.save(&mut vault, -1).unwrap();
+        assert_eq!(
+            vault.query("SELECT app,up,down FROM usage", &[]).unwrap(),
+            vec![vec!["org.example.App", "100", "900"]]
+        );
+        assert!(exchange.save(&mut vault, -1).is_err());
         let rows = vault
             .query("SELECT host,ip,state,hits,body FROM flows", &[])
             .unwrap();
@@ -703,7 +980,7 @@ mod tests {
             .unwrap();
         exchange.transport = "UDP";
         exchange.observed = Some(("2001:db8::1".into(), Some(2)));
-        exchange.save(&mut vault).unwrap();
+        exchange.save(&mut vault, -1).unwrap();
         let rows = vault
             .query("SELECT proto,state,hits,body FROM flows", &[])
             .unwrap();
@@ -732,7 +1009,7 @@ mod tests {
             "proto": "TCP", "listed": "0", "request": "synthetic-token=42"
         });
         vault.command("recordInspected", &fields).unwrap();
-        fields["request"] = json!("x".repeat(65_537));
+        fields["request"] = json!("x".repeat(crate::https::MAX_INSPECTED + 1));
         assert!(vault.command("recordInspected", &fields).is_err());
         let rows = vault
             .query("SELECT state,hits,body FROM flows", &[])
@@ -759,7 +1036,7 @@ mod tests {
         assert_eq!(vault.command("blockedDomains", &json!({})).unwrap(), saved);
         for bad in [
             "localhost",
-            "192.0.2.1",
+            "999.0.2.1",
             "bad_name.example.org",
             "-a.example.org",
         ] {
@@ -782,6 +1059,179 @@ mod tests {
             .query("SELECT host,state,hits FROM flows", &[])
             .unwrap();
         assert_eq!(rows, vec![vec!["tracker.example.org", "blocked", "0"]]);
+    }
+
+    #[test]
+    fn viewable_requests_are_redacted_and_blocking_and_details_work() {
+        let handle = unsafe { vault_open(c":memory:".as_ptr(), [7_u8; 32].as_ptr()) };
+        assert!(!handle.is_null());
+        let mut vault = unsafe { Box::from_raw(handle) };
+
+        let preview = crate::https::redacted_preview(
+            b"POST /a HTTP/1.1\r\nHost: example.org\r\nAuthorization: Bearer synthetic\r\nCookie: a=1\r\n\r\nname=ann",
+        );
+        assert!(preview.contains("Host: example.org"));
+        assert!(preview.contains("Authorization: [redacted]"));
+        assert!(preview.contains("Cookie: [redacted]"));
+        assert!(!preview.contains("synthetic") && preview.ends_with("name=ann"));
+
+        vault
+            .record_flow(
+                ["org.example.App", "example.org", "192.0.2.1", "TCP", "0"],
+                Some(0),
+                "inspected",
+                Some("HTTP/1.1 · TLSv1.3 · TLS_AES_128_GCM_SHA256"),
+                Some(&preview),
+                r#"{"pid":"42"}"#,
+            )
+            .unwrap();
+        let snapshot = vault.command("snapshot", &json!({})).unwrap();
+        let row = &snapshot["recent"][0];
+        assert_eq!(row[9], "HTTP/1.1 · TLSv1.3 · TLS_AES_128_GCM_SHA256");
+        assert_eq!(row[10], "1");
+        assert_eq!(row[11], r#"{"pid":"42"}"#);
+        let id = row[8].as_str().unwrap().to_owned();
+        let body = vault.command("flowBody", &json!({ "id": id })).unwrap();
+        assert_eq!(body, json!(preview));
+        assert_eq!(
+            vault.command("flowBody", &json!({ "id": "999" })).unwrap(),
+            json!(null)
+        );
+        assert!(vault.command("flowBody", &json!({ "id": "x" })).is_err());
+
+        // A passed flow gets its TLS session named once; inspected rows are left alone.
+        vault
+            .command(
+                "record",
+                &json!({"app": "a", "host": "h.example.org", "ip": "192.0.2.2", "proto": "TCP", "listed": "0", "tls": "1"}),
+            )
+            .unwrap();
+        let detail = json!({"app": "a", "host": "h.example.org", "ip": "192.0.2.2", "detail": "TLSv1.3 · TLS_AES_256_GCM_SHA384"});
+        vault.command("recordDetail", &detail).unwrap();
+        vault
+            .command(
+                "recordDetail",
+                &json!({"app": "a", "host": "h.example.org", "ip": "192.0.2.2", "detail": "other"}),
+            )
+            .unwrap();
+        assert_eq!(
+            vault
+                .query("SELECT detail FROM flows WHERE app='a'", &[])
+                .unwrap(),
+            vec![vec!["TLSv1.3 · TLS_AES_256_GCM_SHA384"]]
+        );
+
+        let list = vault
+            .command("blockDomain", &json!({"domain": "Tracker.Example.org"}))
+            .unwrap();
+        assert_eq!(list, json!("tracker.example.org"));
+        let list = vault
+            .command("blockDomain", &json!({"domain": "ads.example.net"}))
+            .unwrap();
+        assert_eq!(list, json!("ads.example.net\ntracker.example.org"));
+        let list = vault
+            .command("blockDomain", &json!({"domain": "192.0.2.1"}))
+            .unwrap();
+        assert!(list.as_str().unwrap().contains("192.0.2.1"));
+        for bad in ["bad domain", "localhost"] {
+            assert!(vault
+                .command("blockDomain", &json!({ "domain": bad }))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn early_row_appears_before_the_response_and_is_finished_later() {
+        let handle = unsafe { vault_open(c":memory:".as_ptr(), [7_u8; 32].as_ptr()) };
+        assert!(!handle.is_null());
+        let mut vault = unsafe { Box::from_raw(handle) };
+        let id = unsafe {
+            vault_record_early(
+                &mut vault,
+                c"org.example.App".as_ptr(),
+                c"example.org".as_ptr(),
+                c"192.0.2.1".as_ptr(),
+                2,
+                c"POST / HTTP/1.1".as_ptr(),
+                c"{}".as_ptr(),
+            )
+        };
+        assert!(id >= 0);
+        let rows = vault
+            .query("SELECT state,hits,detail,body FROM flows", &[])
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![vec!["inspected", "2", "HTTP/1.1", "POST / HTTP/1.1"]]
+        );
+        let mut exchange = HttpsExchange {
+            process: String::new(),
+            app: "org.example.App".into(),
+            host: "example.org".into(),
+            port: 443,
+            ready: None,
+            observed: None,
+            transport: "TCP",
+            usage: (5, 9),
+            detail: Some("HTTP/1.1 · TLSv1.3 · TLS_AES_128_GCM_SHA256".into()),
+            body: None,
+            failure: None,
+            origin_ip: None,
+        };
+        exchange.save(&mut vault, id).unwrap();
+        // The same row is finished, not duplicated, and usage is counted once.
+        let rows = vault.query("SELECT detail FROM flows", &[]).unwrap();
+        assert_eq!(
+            rows,
+            vec![vec!["HTTP/1.1 · TLSv1.3 · TLS_AES_128_GCM_SHA256"]]
+        );
+        assert_eq!(
+            vault.query("SELECT app,up,down FROM usage", &[]).unwrap(),
+            vec![vec!["org.example.App", "5", "9"]]
+        );
+    }
+
+    #[test]
+    fn usage_adds_up_per_app_and_rejects_bad_values() {
+        let handle = unsafe { vault_open(c":memory:".as_ptr(), [7_u8; 32].as_ptr()) };
+        assert!(!handle.is_null());
+        let mut vault = unsafe { Box::from_raw(handle) };
+        for (app, up, down) in [("org.example.A", "10", "90"), ("org.example.A", "5", "5")] {
+            vault
+                .command(
+                    "recordUsage",
+                    &json!({ "app": app, "up": up, "down": down }),
+                )
+                .unwrap();
+        }
+        vault
+            .command(
+                "recordUsage",
+                &json!({ "app": "org.example.B", "up": "1", "down": "2" }),
+            )
+            .unwrap();
+        for bad in [("", "1", "1"), ("a", "-1", "1"), ("a", "1", "x")] {
+            assert!(vault
+                .command(
+                    "recordUsage",
+                    &json!({ "app": bad.0, "up": bad.1, "down": bad.2 })
+                )
+                .is_err());
+        }
+        let rows = vault
+            .query(
+                "SELECT app,sum(up+down) FROM usage GROUP BY 1 ORDER BY 2 DESC",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![vec!["org.example.A", "110"], vec!["org.example.B", "3"]]
+        );
+        let activity = vault.command("snapshot", &json!({})).unwrap();
+        assert_eq!(activity["activity"]["appBytes"][0][1], "110");
+        vault.command("clearHistory", &json!({})).unwrap();
+        assert!(vault.query("SELECT 1 FROM usage", &[]).unwrap().is_empty());
     }
 
     #[test]

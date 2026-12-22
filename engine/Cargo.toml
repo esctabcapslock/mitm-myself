@@ -5,13 +5,16 @@ edition = "2021"
 [lib]
 crate-type = ["rlib", "staticlib"]
 [dependencies]
+brotli-decompressor = "6.4.2"
 bytes = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 regex = "1.11"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ruzstd = "0.9.1"
 serde_json = "1"
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 tokio = { version = "1", features = ["rt", "time"] }

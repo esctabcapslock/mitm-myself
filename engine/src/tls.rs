@@ -1,7 +1,7 @@
 //! TLS sessions for inspected connections.
 use crate::certificate::Identity;
 use std::{
-    ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString},
+    ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr, CString},
     io::{self, Read, Write},
     net::TcpStream,
     os::fd::AsRawFd,
@@ -66,6 +66,9 @@ extern "C" {
     fn SSL_connect(tls: Handle) -> c_int;
     fn SSL_get_verify_result(tls: Handle) -> c_long;
     fn SSL_get_error(tls: Handle, result: c_int) -> c_int;
+    fn SSL_get_version(tls: Handle) -> *const c_char;
+    fn SSL_get_current_cipher(tls: Handle) -> Handle;
+    fn SSL_CIPHER_get_name(cipher: Handle) -> *const c_char;
     fn SSL_read(tls: Handle, output: Handle, size: c_int) -> c_int;
     fn SSL_write(tls: Handle, input: *const c_void, size: c_int) -> c_int;
 }
@@ -74,6 +77,8 @@ extern "C" {
 extern "C" {
     fn X509_VERIFY_PARAM_set_hostflags(param: Handle, flags: u32);
     fn ERR_clear_error();
+    fn ERR_peek_last_error() -> c_ulong;
+    fn ERR_reason_error_string(error: c_ulong) -> *const c_char;
     fn d2i_AutoPrivateKey(target: *mut Handle, input: *mut *const u8, length: c_long) -> Handle;
     fn EVP_PKEY_free(key: Handle);
 }
@@ -264,6 +269,7 @@ impl TlsStream {
             let tls = stream.tls.0;
             configure_origin_name(tls, &name)?;
             let result = SSL_connect(tls);
+            let error = (result != 1).then(|| SSL_get_error(tls, result));
             let verification = SSL_get_verify_result(tls);
             if verification != 0 {
                 return Err(io::Error::new(
@@ -271,11 +277,41 @@ impl TlsStream {
                     format!("Upstream certificate verification failed ({verification})"),
                 ));
             }
-            if result != 1 {
-                return Err(io::Error::other("Upstream TLS handshake failed"));
+            if let Some(error) = error {
+                let reason = ERR_reason_error_string(ERR_peek_last_error());
+                let detail = if reason.is_null() {
+                    format!("SSL error {error}")
+                } else {
+                    CStr::from_ptr(reason).to_string_lossy().into_owned()
+                };
+                return Err(io::Error::other(format!(
+                    "Upstream TLS handshake failed ({detail})"
+                )));
             }
             Ok(stream)
         }
+    }
+
+    /// Negotiated protocol version and cipher suite, such as `TLSv1.3 · TLS_AES_128_GCM_SHA256`.
+    pub fn description(&self) -> Option<String> {
+        let text = |pointer: *const c_char| {
+            (!pointer.is_null()).then(|| {
+                unsafe { CStr::from_ptr(pointer) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        };
+        let version = text(unsafe { SSL_get_version(self.tls.0) })?;
+        let cipher = unsafe { SSL_get_current_cipher(self.tls.0) };
+        let cipher = if cipher.is_null() {
+            None
+        } else {
+            text(unsafe { SSL_CIPHER_get_name(cipher) })
+        };
+        Some(match cipher {
+            Some(cipher) => format!("{version} · {cipher}"),
+            None => version,
+        })
     }
 
     /// Sends a TLS close notification.

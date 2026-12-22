@@ -1,8 +1,8 @@
 # Architecture
 
 - Rust core: domain matching, bounded regex inspection, IP and protocol stats, and one SQLCipher database behind a C interface.
-- Rust owns the macOS vault, validation, and retention. The service uses Argon2id and AES-GCM to protect a random database key with a user-set password. Swift bridges XPC and user authentication. Stores up to 4,096 connection records for seven days. Request body retention is off. Rust generates the local root with OpenSSL and stores its key in the vault.
-- The Rust HTTPS relay handles one HTTP/1.1 request per connection with two TLS sessions. ALPN is limited to HTTP/1.1. Rust inspects the request and records only the destination IP and match count.
+- Rust owns the macOS vault, validation, and retention. The service uses Argon2id and AES-GCM to protect a random database key with a user-set password. Swift bridges XPC and user authentication. Stores up to 4,096 connection records for seven days. Request bodies are not kept for long: an inspected HTTP/1.1 request (up to 64 KiB shown) is stored in the vault for 10 minutes and its row appears when the request arrives, before the response ends. Bodies up to 32 MiB, including chunked ones, are inspected whole; larger ones are streamed without rules, with credential headers (Authorization, Cookie, API keys) replaced, and is then erased so the connection list can show it. Rust generates the local root with OpenSSL and stores its key in the vault.
+- The Rust HTTPS relay handles one HTTP/1.1 request per connection with two TLS sessions. ALPN is limited to HTTP/1.1. Rust inspects the request and records the destination IP, match count, negotiated TLS session, and the short-lived redacted request described above.
 - Replacement rules (`pattern => replacement`) live in the vault. The relay applies them to the UTF-8 request body after inspection counts matches on the original, then rewrites `Content-Length`. Headers, non-text bodies, and bodies that would grow past 64 KiB are not rewritten.
 - A root helper (`macos/Helper`) redirects TCP port 443 traffic with pf. It needs no entitlement, provisioning profile, or change to SIP or AMFI. It loads rules into one anchor under `com.apple/`, which the default ruleset already evaluates, and redirects only the chosen user's traffic to loopback listeners. Its own traffic runs as root and is not redirected. A watchdog process removes the anchor and releases the pf token even if the helper is killed.
 - The helper finds the app and the original destination with libproc. The app's socket carries the destination it connected to, and its signing identifier names the app. If no socket matches, the helper resets the connection.
@@ -77,7 +77,7 @@ sequenceDiagram
     App->>Vault: HTTP/1.1 request
     Vault->>Origin: Request with replaced body and Connection: close
     Origin-->>App: Response through the relay
-    Vault->>Vault: Save destination IP and match count only
+    Vault->>Vault: Save IP, match count, TLS session, and a 10-minute redacted request
 ```
 
 Run `scripts/build-app.sh --local` with Rust, Swift 6, Python 3, SQLCipher, and OpenSSL 3.2 or later. The build locates libraries via pkg-config and ad-hoc signs the dashboard and embedded Vault. The dashboard pins the embedded Vault's code hash, and the Vault uses the enclosing app's designated requirement. To build for an external signing workflow, set `VAULT_CLIENT_REQUIREMENT` and `VAULT_SERVICE_REQUIREMENT`, run `scripts/build-app.sh`, then sign the embedded service and the app in that order.

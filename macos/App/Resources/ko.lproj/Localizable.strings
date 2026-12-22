@@ -78,7 +78,7 @@
 "Save and Apply" = "저장하고 적용";
 "Saved. New inspected connections use these rules." = "저장했습니다. 새 검사 대상 연결부터 적용됩니다.";
 "Saved. The network helper applies it to new connections." = "저장했습니다. 네트워크 헬퍼가 새 연결부터 적용합니다.";
-"Saved. The network helper blocks these domains." = "저장했습니다. 네트워크 헬퍼가 이 도메인들을 차단합니다.";
+"Saved and sent to the helper for new connections." = "저장했습니다. 새 연결에 적용하도록 도우미에 보냈습니다.";
 "Set Password for Existing Vault" = "기존 보관함 암호 설정";
 "Set up Touch ID again" = "Touch ID 다시 설정";
 "Settings" = "설정";
@@ -220,3 +220,9 @@
 "Packets by IP protocol" = "IP 프로토콜별 패킷";
 "IP protocol %@" = "IP 프로토콜 %@";
 "HTTP/3/UDP · Inspected" = "HTTP/3/UDP · 검사됨";
+"Could not add the certificate to your keychain." = "인증서를 키체인에 추가하지 못했습니다.";
+"macOS now trusts the certificate." = "macOS가 이제 이 인증서를 신뢰합니다.";
+"Trust was canceled. Nothing changed." = "신뢰 설정을 취소했습니다. 바뀐 것은 없습니다.";
+"Could not set trust. Set it to Always Trust in Keychain Access." = "신뢰를 설정하지 못했습니다. 키체인 접근에서 '항상 신뢰'로 바꿔 주세요.";
+"Could not block this domain." = "도메인을 차단하지 못했습니다.";
+"Saved. The monitoring helper has not received the update." = "저장했습니다. 모니터링 도우미에 변경 사항을 보내지 못했습니다.";

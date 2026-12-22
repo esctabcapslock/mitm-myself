@@ -78,7 +78,7 @@
 "Save and Apply" = "Save and Apply";
 "Saved. New inspected connections use these rules." = "Saved. New inspected connections use these rules.";
 "Saved. The network helper applies it to new connections." = "Saved. The network helper applies it to new connections.";
-"Saved. The network helper blocks these domains." = "Saved. The network helper blocks these domains.";
+"Saved and sent to the helper for new connections." = "Saved and sent to the helper for new connections.";
 "Set Password for Existing Vault" = "Set Password for Existing Vault";
 "Set up Touch ID again" = "Set up Touch ID again";
 "Settings" = "Settings";
@@ -220,3 +220,9 @@
 "Packets by IP protocol" = "Packets by IP protocol";
 "IP protocol %@" = "IP protocol %@";
 "HTTP/3/UDP · Inspected" = "HTTP/3/UDP · Inspected";
+"Could not add the certificate to your keychain." = "Could not add the certificate to your keychain.";
+"macOS now trusts the certificate." = "macOS now trusts the certificate.";
+"Trust was canceled. Nothing changed." = "Trust was canceled. Nothing changed.";
+"Could not set trust. Set it to Always Trust in Keychain Access." = "Could not set trust. Set it to Always Trust in Keychain Access.";
+"Could not block this domain." = "Could not block this domain.";
+"Saved. The monitoring helper has not received the update." = "Saved. The monitoring helper has not received the update.";

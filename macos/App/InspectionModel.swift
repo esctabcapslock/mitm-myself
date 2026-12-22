@@ -56,6 +56,10 @@ final class InspectionModel {
     private var status = ""
 
     private(set) var enabled = UserDefaults.standard.bool(forKey: "HTTPSInspectionEnabled")
+    private(set) var nodeTrust = UserDefaults.standard.bool(forKey: "NodeTrustEnabled")
+    private var nodeResult: NodeTrust.Result = .off
+    private var uvTrust = UserDefaults.standard.bool(forKey: "UvTrustEnabled")
+    private lazy var uvResult = uvTrust ? UvTrust.configure(true) : .off
 
     init(client: VaultClient, monitoring: MonitoringModel) {
         self.client = client
@@ -93,8 +97,34 @@ final class InspectionModel {
         monitoring?.link?.configureInspection(exceptions: active ? saved : nil)
     }
 
+    /// Turns the Node.js setup on or off. While on, it follows certificate changes.
+    func setNodeTrust(_ value: Bool) {
+        nodeTrust = value
+        UserDefaults.standard.set(value, forKey: "NodeTrustEnabled")
+        syncNodeTrust()
+    }
+
+    func setUvTrust(_ enabled: Bool) {
+        uvResult = UvTrust.configure(enabled)
+        guard enabled || uvResult != .failed else { return }
+        uvTrust = enabled
+        UserDefaults.standard.set(enabled, forKey: "UvTrustEnabled")
+    }
+
+    private func syncNodeTrust() {
+        if !nodeTrust {
+            nodeResult = NodeTrust.disable()
+        } else if let bytes = certificate {
+            nodeResult = NodeTrust.enable(certificate: bytes)
+        } else if unlocked {
+            // The certificate is gone, so nothing should point at it.
+            nodeResult = NodeTrust.disable()
+        }
+    }
+
     private func setCertificate(_ bytes: Data?) {
         certificate = bytes
+        syncNodeTrust()
         trust = bytes == nil ? .missing : .checking
         apply()
         refreshTrust(force: true)
@@ -114,6 +144,30 @@ final class InspectionModel {
             guard unlocked, certificate == bytes, trust != state else { return }
             trust = state
             apply()
+        }
+    }
+
+    /// Adds the certificate to the login keychain if needed, then asks macOS to trust it.
+    /// macOS shows its own authentication prompt. If that fails, Keychain Access opens instead.
+    func trustCertificate() {
+        guard let bytes = certificate, let certificate = SecCertificateCreateWithData(nil, bytes as CFData) else {
+            status = String(localized: "No local certificate is available.")
+            return
+        }
+        let added = SecItemAdd([kSecClass: kSecClassCertificate, kSecValueRef: certificate] as CFDictionary, nil)
+        guard added == errSecSuccess || added == errSecDuplicateItem else {
+            status = String(localized: "Could not add the certificate to your keychain.")
+            return openKeychainAccess()
+        }
+        switch SecTrustSettingsSetTrustSettings(certificate, .user, nil) {
+        case errSecSuccess:
+            status = String(localized: "macOS now trusts the certificate.")
+            refreshTrust(force: true)
+        case errAuthorizationCanceled:
+            status = String(localized: "Trust was canceled. Nothing changed.")
+        default:
+            status = String(localized: "Could not set trust. Set it to Always Trust in Keychain Access.")
+            openKeychainAccess()
         }
     }
 
@@ -237,6 +291,15 @@ final class InspectionModel {
         status = failed ? String(localized: "Some apps could not be added.") : ""
     }
 
+    /// Adds an app to the exceptions and saves right away.
+    func excludeApp(_ identifier: String) async {
+        guard unlocked, !identifier.isEmpty, !identifier.contains("\n") else { return }
+        if !exceptions.contains(identifier) {
+            exceptions.append(identifier)
+        }
+        await saveExceptions()
+    }
+
     func removeApp(_ identifier: String) {
         exceptions.removeAll { $0 == identifier }
     }
@@ -270,8 +333,15 @@ final class InspectionModel {
         return try? JSONEncoder().encode(State(
             unlocked: unlocked,
             hasCertificate: certificate != nil,
+            publicCertificate: certificate?.base64EncodedString(),
             trust: trust,
             enabled: enabled,
+            nodeTrust: nodeTrust,
+            nodeState: nodeTrust && certificate == nil ? .off : nodeResult,
+            nodeTarget: NodeTrust.target,
+            uvTrust: uvTrust,
+            uvState: uvResult,
+            uvTarget: UvTrust.target,
             busy: busy,
             status: status,
             dirty: exceptions != saved,
@@ -287,8 +357,15 @@ final class InspectionModel {
     private struct State: Encodable {
         let unlocked: Bool
         let hasCertificate: Bool
+        let publicCertificate: String?
         let trust: InspectionTrust
         let enabled: Bool
+        let nodeTrust: Bool
+        let nodeState: NodeTrust.Result
+        let nodeTarget: String
+        let uvTrust: Bool
+        let uvState: NodeTrust.Result
+        let uvTarget: String
         let busy: Bool
         let status: String
         let dirty: Bool

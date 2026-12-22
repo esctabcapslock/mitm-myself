@@ -1,6 +1,7 @@
+import Darwin
 import Foundation
 
-/// Blocked domains and inspected apps. Blocked domains are also saved in a root-only file so
+/// Blocked domains and IP addresses, and inspected apps. Blocked domains are also saved in a root-only file so
 /// blocking continues while the dashboard is closed. Inspected apps are re-sent on every connect.
 final class Settings: @unchecked Sendable {
     private let lock = NSLock()
@@ -21,13 +22,28 @@ final class Settings: @unchecked Sendable {
 
     private static func validDomains(_ names: [String]) -> Bool {
         names.count <= 1024 && names.allSatisfy {
-            $0.utf8.count <= 253 && $0.contains(".") && !$0.hasSuffix(".") && $0 == $0.lowercased()
+            canonicalAddress($0) != nil
+                || ($0.utf8.count <= 253 && $0.contains(".") && !$0.hasSuffix(".") && $0 == $0.lowercased())
         }
+    }
+
+    /// The numeric form of an IPv4 or IPv6 address, or nil if the text is not one.
+    static func canonicalAddress(_ text: String) -> String? {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        if inet_pton(AF_INET, text, &v4) == 1 {
+            return inet_ntop(AF_INET, &v4, &buffer, socklen_t(buffer.count)).map { String(cString: $0) }
+        }
+        if inet_pton(AF_INET6, text, &v6) == 1 {
+            return inet_ntop(AF_INET6, &v6, &buffer, socklen_t(buffer.count)).map { String(cString: $0) }
+        }
+        return nil
     }
 
     /// Replaces the lists that are present. Returns false and changes nothing if any is invalid.
     func update(blocked names: [String]?, inspected apps: [String]?, inspectionExceptions exceptions: [String]?) -> Bool {
-        let cleaned = names?.map { $0.lowercased() }
+        let cleaned = names?.map { Self.canonicalAddress($0) ?? $0.lowercased() }
         if let cleaned, !Self.validDomains(cleaned) {
             return false
         }
@@ -69,7 +85,15 @@ final class Settings: @unchecked Sendable {
         }
     }
 
+    /// Matches a destination address listed in the blocklist.
+    func isBlockedAddress(_ address: String) -> Bool {
+        guard let canonical = Self.canonicalAddress(address) else { return false }
+        return lock.withLock { blocked.contains(canonical) }
+    }
+
     func isInspected(_ app: String, pid: pid_t) -> Bool {
+        // An unidentified process can be the Vault opening its upstream connection.
+        guard app != unknownAppIdentifier else { return false }
         let (exceptions, explicitlyInspected) = lock.withLock { (inspectionExceptions, inspected.contains(app)) }
         guard let exceptions else { return explicitlyInspected }
         if exceptions.isEmpty {

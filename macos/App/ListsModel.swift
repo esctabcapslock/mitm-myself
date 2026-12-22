@@ -24,6 +24,7 @@ final class ListsModel {
         var ok = false
         var text: String?
         var status = ""
+        var pending = false
     }
 
     private func decodeText(_ data: Data?) -> String? {
@@ -65,7 +66,7 @@ final class ListsModel {
             return encode(Reply(status: String(localized: "Could not unlock this list.")))
         }
         if kind == .blocked {
-            apply(text)
+            _ = apply(text)
         }
         return encode(Reply(ok: true, text: text))
     }
@@ -90,19 +91,40 @@ final class ListsModel {
             return encode(Reply(status: failure))
         }
         let list = kind == .rules ? text : saved
-        if kind == .blocked {
-            apply(list)
-        }
+        let pending = kind == .blocked && !apply(list)
         let message = switch kind {
-        case .blocked: String(localized: "Saved. The network helper blocks these domains.")
+        case .blocked: blockedStatus(pending: pending)
         case .replacements: String(localized: "Saved. New inspected connections use these rules.")
         case .rules: String(localized: "Inspection rules saved.")
         }
-        return encode(Reply(ok: true, text: list, status: list.isEmpty && kind != .rules ? String(localized: "The list is empty.") : message))
+        return encode(Reply(
+            ok: true, text: list,
+            status: !pending && list.isEmpty && kind != .rules ? String(localized: "The list is empty.") : message,
+            pending: pending
+        ))
     }
 
-    private func apply(_ list: String) {
-        monitoring?.link?.setBlocked(list.split(separator: "\n").map(String.init))
+    /// Adds one domain to the blocked list and sends the result to the helper.
+    func blockDomain(_ domain: String) async -> Data? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        let data = await request { endpoint, reply in endpoint.blockDomain(domain, reply: reply) }
+        guard let list = decodeText(data) else {
+            return encode(Reply(status: String(localized: "Could not block this domain.")))
+        }
+        let pending = !apply(list)
+        return encode(Reply(ok: true, text: list, status: blockedStatus(pending: pending), pending: pending))
+    }
+
+    private func blockedStatus(pending: Bool) -> String {
+        pending
+            ? String(localized: "Saved. The monitoring helper has not received the update.")
+            : String(localized: "Saved and sent to the helper for new connections.")
+    }
+
+    private func apply(_ list: String) -> Bool {
+        monitoring?.link?.setBlocked(list.split(separator: "\n").map(String.init)) == true
     }
 
     func updateDomains() async -> Data? {

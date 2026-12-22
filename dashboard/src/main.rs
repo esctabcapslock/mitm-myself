@@ -1,12 +1,16 @@
 mod network;
 #[cfg(target_os = "macos")]
+mod request_preview;
+mod ui;
+#[cfg(target_os = "macos")]
 mod vault;
 
-use eframe::egui::{self, Color32, Pos2, Shape, Stroke, Vec2};
+use eframe::egui::{self, Vec2};
 use network::{Rate, Sample};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
+use ui::theme::Weight as _;
 
 const SAMPLES: usize = 60;
 
@@ -18,13 +22,12 @@ struct Labels {
     waiting: &'static str,
     unavailable: &'static str,
     chart: &'static str,
+    ago: &'static str,
+    now: &'static str,
 }
 
 impl Labels {
-    fn system(context: &egui::Context) -> Self {
-        let locale = sys_locale::get_locale().unwrap_or_default();
-        let korean = locale.split(['-', '_']).next() == Some("ko") && korean_font().is_some();
-        configure(context, korean);
+    fn new(korean: bool) -> Self {
         if korean {
             Self {
                 activity: "네트워크 활동",
@@ -34,6 +37,8 @@ impl Labels {
                 waiting: "인터페이스 데이터 수집 중…",
                 unavailable: "인터페이스 카운터를 읽을 수 없습니다. 다시 시도 중…",
                 chart: "인터페이스 처리량 변화 그래프",
+                ago: "1분 전",
+                now: "지금",
             }
         } else {
             Self {
@@ -44,43 +49,49 @@ impl Labels {
                 waiting: "Collecting interface data…",
                 unavailable: "Could not read interface counters. Retrying…",
                 chart: "Interface throughput over recent samples",
+                ago: "1 min ago",
+                now: "Now",
             }
         }
     }
 }
 
-type ChartSeries = (Color32, f32, fn(&Rate) -> f64);
-
-fn configure(context: &egui::Context, korean: bool) {
+fn configure(context: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Some(bytes) = korean.then(korean_font).flatten() {
+    fonts.font_data.insert(
+        "inter".into(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "inter-bold".into(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")).into(),
+    );
+    // Order matters: the icon font also defines ASCII glyphs, so Inter must come first.
+    // The bundled Inter files are subsets without private-use glyphs, which belong to icons.
+    let mut regular = vec!["inter".to_owned()];
+    let mut bold = vec!["inter-bold".to_owned()];
+    #[cfg(target_os = "macos")]
+    {
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        regular.push("phosphor".into());
+        bold.push("phosphor".into());
+    }
+    if let Some(bytes) = korean_font() {
         fonts
             .font_data
             .insert("korean".into(), egui::FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .push("korean".into());
+        regular.push("korean".into());
+        bold.push("korean".into());
     }
-    #[cfg(target_os = "macos")]
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, regular);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(ui::theme::BOLD.into()), bold);
     context.set_fonts(fonts);
-    context.all_styles_mut(|style| {
-        let radius = egui::CornerRadius::same(2);
-        let widgets = &mut style.visuals.widgets;
-        for widget in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-            &mut widgets.open,
-        ] {
-            widget.corner_radius = radius;
-        }
-        style.visuals.window_corner_radius = radius;
-        style.visuals.menu_corner_radius = radius;
-    });
+    ui::theme::apply(context);
+    ui::theme::restore(context);
 }
 
 #[cfg(target_os = "macos")]
@@ -107,8 +118,32 @@ fn korean_font() -> Option<Vec<u8>> {
     None
 }
 
+/// One level of navigation: the activity page plus the vault pages.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Activity,
+    Vault(vault::Tab),
+}
+
+#[cfg(target_os = "macos")]
+impl Page {
+    /// Position in the tab strip; decides which way a page slides in.
+    fn order(self) -> u8 {
+        match self {
+            Self::Activity => 0,
+            Self::Vault(vault::Tab::Connections) => 1,
+            Self::Vault(vault::Tab::Charts) => 2,
+            Self::Vault(vault::Tab::Inspection) => 3,
+            Self::Vault(vault::Tab::Lists) => 4,
+        }
+    }
+}
+
 struct Dashboard {
     labels: Labels,
+    language: ui::settings::Language,
+    korean: bool,
     receiver: Receiver<Option<Rate>>,
     history: VecDeque<Rate>,
     unavailable: bool,
@@ -116,15 +151,25 @@ struct Dashboard {
     vault: Option<vault::Vault>,
     #[cfg(target_os = "macos")]
     vault_error: Option<String>,
+    /// Page on screen, when it changed, and the slide direction (1 forward, -1 back).
     #[cfg(target_os = "macos")]
-    show_vault: bool,
+    shown: Page,
+    #[cfg(target_os = "macos")]
+    shown_at: std::time::Instant,
+    #[cfg(target_os = "macos")]
+    slide: f32,
+    #[cfg(target_os = "macos")]
+    page: Page,
 }
 
 impl Dashboard {
     fn new(context: &egui::Context) -> Self {
-        let labels = Labels::system(context);
+        let language = ui::settings::Language::load();
+        let korean = language.korean();
+        configure(context);
+        let labels = Labels::new(korean);
         #[cfg(target_os = "macos")]
-        let vault = vault::Vault::open(context, labels.activity == "네트워크 활동");
+        let vault = vault::Vault::open(context, korean);
         #[cfg(target_os = "macos")]
         let (vault, vault_error) = match vault {
             Ok(vault) => (Some(vault), None),
@@ -159,6 +204,8 @@ impl Dashboard {
         });
         Self {
             labels,
+            language,
+            korean,
             receiver,
             history: VecDeque::with_capacity(SAMPLES),
             unavailable: false,
@@ -167,52 +214,22 @@ impl Dashboard {
             #[cfg(target_os = "macos")]
             vault_error,
             #[cfg(target_os = "macos")]
-            show_vault: true,
-        }
-    }
-
-    fn throughput(&self, ui: &mut egui::Ui) {
-        let (response, painter) =
-            ui.allocate_painter(Vec2::new(ui.available_width(), 230.0), egui::Sense::hover());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, self.labels.chart));
-        let rect = response.rect.shrink(2.0);
-        painter.hline(
-            rect.x_range(),
-            rect.bottom(),
-            Stroke::new(1.0, ui.visuals().weak_text_color()),
-        );
-        let max = self
-            .history
-            .iter()
-            .fold(1.0_f64, |max, rate| max.max(rate.received).max(rate.sent));
-        let series: [ChartSeries; 2] = [
-            (ui.visuals().selection.stroke.color, 3.0, |rate| {
-                rate.received
-            }),
-            (ui.visuals().text_color(), 1.0, |rate| rate.sent),
-        ];
-        for (color, width, value) in series {
-            let offset = SAMPLES - self.history.len();
-            let points: Vec<_> = self
-                .history
-                .iter()
-                .enumerate()
-                .map(|(index, rate)| {
-                    Pos2::new(
-                        rect.left() + (offset + index) as f32 * rect.width() / (SAMPLES - 1) as f32,
-                        rect.bottom() - (value(rate) / max) as f32 * rect.height(),
-                    )
-                })
-                .collect();
-            if points.len() > 1 {
-                painter.add(Shape::line(points, Stroke::new(width, color)));
-            }
+            page: Page::Vault(vault::Tab::Connections),
+            #[cfg(target_os = "macos")]
+            shown: Page::Vault(vault::Tab::Connections),
+            #[cfg(target_os = "macos")]
+            shown_at: std::time::Instant::now() - Duration::from_secs(5),
+            #[cfg(target_os = "macos")]
+            slide: 1.0,
         }
     }
 }
 
 impl eframe::App for Dashboard {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         for value in self.receiver.try_iter() {
             self.unavailable = value.is_none();
@@ -229,75 +246,207 @@ impl eframe::App for Dashboard {
         egui::Frame::new().inner_margin(24).show(ui, |ui| {
             #[cfg(target_os = "macos")]
             if let Some(vault) = &mut self.vault {
-                vault.monitoring_ui(ui);
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.show_vault, false, self.labels.activity);
-                    let history = if self.labels.activity == "네트워크 활동" {
-                        "보관함"
+                let page = &mut self.page;
+                let activity = self.labels.activity;
+                let language = &mut self.language;
+                let korean = self.korean;
+                let text = |english: &'static str, korean_text: &'static str| {
+                    if korean {
+                        korean_text
                     } else {
-                        "Vault"
+                        english
+                    }
+                };
+                let unlocked = vault.is_unlocked();
+                let icon = |open: &'static str| {
+                    if unlocked {
+                        open
+                    } else {
+                        egui_phosphor::regular::LOCK_SIMPLE
+                    }
+                };
+                // The lock icon already marks a locked vault, so only tabs with a real state get a dot.
+                let inspection = if unlocked {
+                    vault.inspection_status()
+                } else {
+                    None
+                };
+                let mut language_changed = false;
+                vault.monitoring_ui(
+                    ui,
+                    |ui| {
+                        use egui_phosphor::regular as icons;
+                        use ui::components::TabItem;
+                        ui::components::tabs(
+                            ui,
+                            page,
+                            &[
+                                TabItem {
+                                    value: Page::Activity,
+                                    icon: icons::PULSE,
+                                    label: activity,
+                                    status: None,
+                                },
+                                TabItem {
+                                    value: Page::Vault(vault::Tab::Connections),
+                                    icon: icon(icons::GLOBE),
+                                    label: text("Connections", "연결"),
+                                    status: None,
+                                },
+                                TabItem {
+                                    value: Page::Vault(vault::Tab::Charts),
+                                    icon: icon(icons::CHART_BAR),
+                                    label: text("Charts", "차트"),
+                                    status: None,
+                                },
+                                TabItem {
+                                    value: Page::Vault(vault::Tab::Inspection),
+                                    icon: icon(icons::SHIELD_CHECK),
+                                    label: text("HTTPS Inspection", "HTTPS 검사"),
+                                    status: inspection,
+                                },
+                                TabItem {
+                                    value: Page::Vault(vault::Tab::Lists),
+                                    icon: icon(icons::LIST_BULLETS),
+                                    label: text("Lists and Rules", "목록과 규칙"),
+                                    status: None,
+                                },
+                            ],
+                        );
+                    },
+                    |ui, extra| language_changed = ui::settings::menu(ui, language, extra),
+                );
+                if language_changed {
+                    self.korean = self.language.korean();
+                    self.labels = Labels::new(self.korean);
+                    vault.set_korean(self.korean);
+                }
+                ui::components::divider(ui);
+                vault.monitoring_notice(ui);
+            }
+            // The page slides in from the side it sits on and fades in.
+            #[cfg(target_os = "macos")]
+            let (offset, opacity) = {
+                if self.page != self.shown {
+                    self.slide = if self.page.order() >= self.shown.order() {
+                        1.0
+                    } else {
+                        -1.0
                     };
-                    ui.selectable_value(&mut self.show_vault, true, history);
-                });
-                ui.separator();
-                if self.show_vault {
-                    vault.ui(ui);
+                    self.shown = self.page;
+                    self.shown_at = std::time::Instant::now();
+                }
+                let progress = (self.shown_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                if progress < 1.0 {
+                    ui.ctx().request_repaint();
+                }
+                let eased = 1.0 - (1.0 - progress).powi(3);
+                ((1.0 - eased) * 28.0 * self.slide, eased)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (offset, opacity) = (0.0, 1.0);
+            let area = ui
+                .available_rect_before_wrap()
+                .translate(egui::vec2(offset, 0.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                ui.set_opacity(opacity);
+                #[cfg(target_os = "macos")]
+                if let (Page::Vault(tab), Some(vault)) = (self.page, &mut self.vault) {
+                    vault.ui(ui, tab);
                     return;
                 }
-            }
-            #[cfg(target_os = "macos")]
-            if let Some(error) = &self.vault_error {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!(
-                        "{} {} {error}",
-                        egui_phosphor::regular::WARNING,
-                        if self.labels.activity == "네트워크 활동" {
-                            "보관함을 사용할 수 없습니다:"
-                        } else {
-                            "Vault unavailable:"
+                #[cfg(target_os = "macos")]
+                if let Some(error) = &self.vault_error {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!(
+                            "{} {} {error}",
+                            egui_phosphor::regular::WARNING,
+                            if self.korean {
+                                "보관함을 사용할 수 없습니다:"
+                            } else {
+                                "Vault unavailable:"
+                            }
+                        ),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.heading(self.labels.activity);
+                    #[cfg(target_os = "macos")]
+                    if self.vault.is_some() {
+                        return;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui::settings::menu(ui, &mut self.language, &mut |_| {}) {
+                            self.korean = self.language.korean();
+                            self.labels = Labels::new(self.korean);
                         }
-                    ),
-                );
-            }
-            ui.heading(self.labels.activity);
-            ui.add_space(12.0);
-            let rate = self.history.back();
-            ui.horizontal_wrapped(|ui| {
-                let received = rate.map(|rate| rate.received);
-                let sent = rate.map(|rate| rate.sent);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}  {}",
+                    });
+                });
+                ui.add_space(ui::theme::GAP_LARGE);
+                let rate = self.history.back();
+                let colors = ui::theme::palette(ui);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = ui::theme::GAP_PAGE * 2.0;
+                    ui::components::stat(
+                        ui,
                         self.labels.received,
-                        format_rate(received)
-                    ))
-                    .strong()
-                    .color(ui.visuals().selection.stroke.color),
+                        &format_rate(rate.map(|rate| rate.received)),
+                        Some(colors.series[0]),
+                    );
+                    ui::components::stat(
+                        ui,
+                        self.labels.sent,
+                        &format_rate(rate.map(|rate| rate.sent)),
+                        Some(colors.series[1]),
+                    );
+                });
+                ui.add_space(ui::theme::GAP_LARGE);
+                let received: Vec<f64> = self.history.iter().map(|rate| rate.received).collect();
+                let sent: Vec<f64> = self.history.iter().map(|rate| rate.sent).collect();
+                let samples = received.len();
+                ui::components::card(ui, |ui| {
+                    ui.label(egui::RichText::new(self.labels.recent).size(16.0).bold());
+                    ui.add_space(ui::theme::GAP);
+                    ui::chart::area(
+                        ui,
+                        &[
+                            ui::chart::Series {
+                                color: colors.series[0],
+                                name: self.labels.received,
+                                values: &received,
+                            },
+                            ui::chart::Series {
+                                color: colors.series[1],
+                                name: self.labels.sent,
+                                values: &sent,
+                            },
+                        ],
+                        SAMPLES,
+                        &|value| format_rate(Some(value)),
+                        (self.labels.ago, self.labels.now),
+                        self.labels.chart,
+                        &|index| format!("-{}s", samples.saturating_sub(index + 1)),
+                    );
+                });
+                let message = if self.unavailable {
+                    self.labels.unavailable
+                } else if rate.is_none() {
+                    self.labels.waiting
+                } else {
+                    ""
+                };
+                ui.allocate_ui_with_layout(
+                    Vec2::new(
+                        ui.available_width(),
+                        ui.text_style_height(&egui::TextStyle::Body) * 2.0,
+                    ),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.label(message);
+                    },
                 );
-                ui.separator();
-                ui.label(format!("{}  {}", self.labels.sent, format_rate(sent)));
             });
-            ui.add_space(12.0);
-            ui.strong(self.labels.recent);
-            self.throughput(ui);
-            let message = if self.unavailable {
-                self.labels.unavailable
-            } else if rate.is_none() {
-                self.labels.waiting
-            } else {
-                ""
-            };
-            ui.allocate_ui_with_layout(
-                Vec2::new(
-                    ui.available_width(),
-                    ui.text_style_height(&egui::TextStyle::Body) * 2.0,
-                ),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.label(message);
-                },
-            );
         });
     }
 }
@@ -321,8 +470,8 @@ fn format_rate(value: Option<f64>) -> String {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 460.0])
-            .with_min_inner_size([360.0, 360.0]),
+            .with_inner_size([1040.0, 720.0])
+            .with_min_inner_size([560.0, 480.0]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

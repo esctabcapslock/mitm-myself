@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 import Security
+#if CONNECTION_DIAGNOSTICS
+    import OSLog
+#endif
 
 #if !EMBED_HELPER_BUILD_IDENTIFIER
     private let helperBuildIdentifier = ""
@@ -16,6 +19,9 @@ final class ControlServer: @unchecked Sendable {
     private let packetTotals: (@Sendable () -> TunnelPacketTotals?)?
     private let setMonitoring: (@Sendable (Bool) -> Bool)?
     private let lock = NSLock()
+    #if CONNECTION_DIAGNOSTICS
+        private let log = Logger(subsystem: "org.mitmmyself", category: "connection-diagnostics")
+    #endif
     private var current: Int32?
     private var queued: [FlowEvent] = []
 
@@ -119,13 +125,13 @@ final class ControlServer: @unchecked Sendable {
                         {
                             shutdown(client, SHUT_RDWR)
                         }
+                        _ = settings.update(blocked: config.blocked, inspected: config.inspected, inspectionExceptions: config.inspectionExceptions)
                         if let setMonitoring, let requested = config.monitoring {
                             let active = setMonitoring(requested)
                             sendMonitoringState(active: active, failed: requested && !active, to: client)
                         } else if setMonitoring != nil, config.requestBuildIdentifier == true {
                             sendMonitoringState(active: false, failed: false, to: client)
                         }
-                        _ = settings.update(blocked: config.blocked, inspected: config.inspected, inspectionExceptions: config.inspectionExceptions)
                     }
                 }
             }
@@ -150,6 +156,9 @@ final class ControlServer: @unchecked Sendable {
     private func send(_ event: FlowEvent, descriptor: Int32?, to client: Int32) -> Bool {
         guard let data = try? JSONEncoder().encode(event) else { return false }
         guard sendMessage(data, descriptor: descriptor, on: client) else {
+            #if CONNECTION_DIAGNOSTICS
+                log.error("Helper control socket write failed; disconnecting dashboard")
+            #endif
             shutdown(client, SHUT_RDWR)
             return false
         }

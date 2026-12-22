@@ -29,8 +29,8 @@ fn valid_host(s: &str) -> bool {
         })
 }
 
-/// Normalizes a user blocklist: one domain per line, `#` comments, at most 1,024 entries.
-/// Returns `None` if any line is not a DNS name with a dot.
+/// Normalizes a user blocklist: one domain or IP address per line, `#` comments, at most 1,024 entries.
+/// Returns `None` if any line is neither a DNS name with a dot nor an IP address.
 pub fn normalize_blocklist(source: &str) -> Option<String> {
     if source.len() > 65_536 {
         return None;
@@ -41,8 +41,14 @@ pub fn normalize_blocklist(source: &str) -> Option<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if let Ok(address) = line.parse::<std::net::IpAddr>() {
+            names.insert(address.to_string());
+            continue;
+        }
         let name = line.trim_end_matches('.').to_ascii_lowercase();
-        if !name.contains('.') || !valid_host(&name) || name.parse::<std::net::IpAddr>().is_ok() {
+        // Digits and dots that are not a valid address are a typo, not a domain.
+        let numeric = name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !name.contains('.') || !valid_host(&name) || numeric {
             return None;
         }
         names.insert(name);
@@ -190,7 +196,7 @@ impl Engine {
             if let std::borrow::Cow::Owned(next) =
                 regex.replace_all(&current, regex::NoExpand(replacement))
             {
-                if next.len() > 65_536 {
+                if next.len() > https::MAX_BODY {
                     return Err(TooLarge);
                 }
                 current = std::borrow::Cow::Owned(next);
@@ -203,7 +209,7 @@ impl Engine {
     }
 
     pub fn hits(&self, bytes: &[u8]) -> Option<u32> {
-        if bytes.len() > 65536 {
+        if bytes.len() > https::MAX_INSPECTED {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;

@@ -1,5 +1,8 @@
 import Darwin
 import Foundation
+#if CONNECTION_DIAGNOSTICS
+    import OSLog
+#endif
 
 /// Accepts connections that pf redirected, looks up the app and the original destination,
 /// then blocks, hands the socket to the dashboard for inspection, or relays untouched.
@@ -9,6 +12,9 @@ final class Proxy: @unchecked Sendable {
     private let user: uid_t
     private let destinationOverride: sockaddr_storage?
     private let limit = DispatchSemaphore(value: 256)
+    #if CONNECTION_DIAGNOSTICS
+        private let log = Logger(subsystem: "org.mitmmyself", category: "connection-diagnostics")
+    #endif
 
     init(settings: Settings, control: ControlServer, user: uid_t, destinationOverride: sockaddr_storage?) {
         self.settings = settings
@@ -51,7 +57,7 @@ final class Proxy: @unchecked Sendable {
                     continue
                 }
                 let address = peer
-                DispatchQueue.global().async {
+                Thread.detachNewThread {
                     self.handle(client, peer: address)
                     self.limit.signal()
                 }
@@ -68,8 +74,13 @@ final class Proxy: @unchecked Sendable {
 
     /// Takes a flow from the tunnel. Returns false if too many connections are in progress.
     func submit(_ client: Int32, source: sockaddr_storage, destination: sockaddr_storage) -> Bool {
-        guard limit.wait(timeout: .now()) == .success else { return false }
-        DispatchQueue.global().async {
+        guard limit.wait(timeout: .now()) == .success else {
+            #if CONNECTION_DIAGNOSTICS
+                log.error("TCP flow rejected: helper connection limit reached (256)")
+            #endif
+            return false
+        }
+        Thread.detachNewThread {
             self.handle(client, peer: source, known: destination)
             self.limit.signal()
         }
@@ -79,19 +90,31 @@ final class Proxy: @unchecked Sendable {
     private func handle(_ client: Int32, peer: sockaddr_storage, known: sockaddr_storage? = nil) {
         var enabled: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
-        guard let local = endpoint(of: peer) else { return reset(client) }
         var found: ClientSocket?
-        for _ in 0 ..< 10 where found == nil {
-            found = findClientSocket(local: local)
-            if found == nil {
-                usleep(20000)
+        if let local = endpoint(of: peer) {
+            for _ in 0 ..< 10 where found == nil {
+                found = findClientSocket(local: local)
+                if found == nil {
+                    usleep(20000)
+                }
             }
         }
-        guard let found else { return reset(client) }
-        let destination = destinationOverride ?? known ?? found.remote
+        guard let destination = destinationOverride ?? known ?? found?.remote else {
+            #if CONNECTION_DIAGNOSTICS
+                log.error("TCP flow reset: original destination unavailable")
+            #endif
+            return reset(client)
+        }
 
-        guard found.uid == user else { return passThrough(client, to: destination) }
-        let app = appIdentifier(pid: found.pid)
+        if let found, found.uid != user {
+            return passThrough(client, to: destination)
+        }
+        let app = found.map { appIdentifier(pid: $0.pid) } ?? unknownAppIdentifier
+        // The vault's own upstream leg of an inspected exchange is not a separate connection.
+        if app == "org.mitmmyself.Vault" {
+            return passThrough(client, to: destination)
+        }
+        let process = flowProcess(found, identifier: app)
         let serverName = peekServerName(client)
         let host: String = if case let .found(name) = serverName {
             name
@@ -100,48 +123,50 @@ final class Proxy: @unchecked Sendable {
         }
         let ip = numericHost(destination)
 
-        if !host.isEmpty, settings.isBlocked(host) {
-            _ = control.publish(FlowEvent(app: app, host: host, ip: ip, action: "blocked"))
+        if settings.isBlockedAddress(ip) || (!host.isEmpty && settings.isBlocked(host)) {
+            _ = control.publish(FlowEvent(app: app, host: host, ip: ip, action: "blocked", process: process))
             return reset(client)
         }
-        // The vault's upstream TLS must pass through without being handed back to it.
-        if app != "org.mitmmyself.Vault", Self.isDNSName(host), !ip.isEmpty, settings.isInspected(app, pid: found.pid),
-           control.publish(FlowEvent(app: app, host: host, ip: ip, action: "relay"), descriptor: client)
+        if let found, Self.isDNSName(host), !ip.isEmpty, settings.isInspected(app, pid: found.pid),
+           control.publish(FlowEvent(app: app, host: host, ip: ip, action: "relay", process: process), descriptor: client)
         {
             close(client)
             return
         }
-        _ = control.publish(FlowEvent(app: app, host: host, ip: ip, action: "passed",
+        let reportedApp = found.map { reportedAppIdentifier(app, pid: $0.pid) } ?? app
+        _ = control.publish(FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed", process: process,
                                       tls: !host.isEmpty || serverName == .encrypted || serverName == .withoutName))
-        passThrough(client, to: destination)
+        passThrough(client, to: destination, report: FlowEvent(app: reportedApp, host: host, ip: ip, action: "passed"))
     }
 
     enum DatagramAction {
-        case forward
+        case forward(FlowEvent?)
         case block
         case inspect(FlowEvent)
     }
 
     func datagramAction(_ datagram: TunnelDatagram, host: String) -> DatagramAction {
         guard let client = findClientSocket(local: datagram.source, udpRemote: datagram.destination), client.uid == user else {
-            return .forward
+            return .forward(nil)
         }
         let app = appIdentifier(pid: client.pid)
+        let process = flowProcess(client, identifier: app)
         let destination = datagram.destination
         let ip = numericHost(storage(destination, v6: datagram.isIPv6))
-        if settings.isBlocked(host), app != "org.mitmmyself.Vault" {
-            let event = FlowEvent(app: app, host: host, ip: ip, action: "blocked", tls: true, transport: "UDP", port: destination.port)
+        if settings.isBlocked(host) || settings.isBlockedAddress(ip), app != "org.mitmmyself.Vault" {
+            let event = FlowEvent(app: app, host: host, ip: ip, action: "blocked", process: process, tls: true, transport: "UDP", port: destination.port)
             _ = control.publish(event)
             return .block
         }
         if app != "org.mitmmyself.Vault", Self.isDNSName(host), !ip.isEmpty, settings.isInspected(app, pid: client.pid) {
-            return .inspect(FlowEvent(app: app, host: host, ip: ip, action: "relay", tls: true, transport: "UDP", port: destination.port))
+            return .inspect(FlowEvent(app: app, host: host, ip: ip, action: "relay", process: process, tls: true, transport: "UDP", port: destination.port))
         }
         if app != "org.mitmmyself.Vault" {
-            let event = FlowEvent(app: app, host: host, ip: ip, action: "passed", tls: true, transport: "UDP", port: destination.port)
+            let event = FlowEvent(app: reportedAppIdentifier(app, pid: client.pid), host: host, ip: ip, action: "passed", process: process, tls: true, transport: "UDP", port: destination.port)
             _ = control.publish(event)
+            return .forward(event)
         }
-        return .forward
+        return .forward(nil)
     }
 
     func publishDatagram(_ event: FlowEvent, descriptor: Int32) -> Bool {
@@ -150,7 +175,7 @@ final class Proxy: @unchecked Sendable {
 
     func reportUninspectedDatagram(_ event: FlowEvent) {
         let passed = FlowEvent(app: event.app, host: event.host, ip: event.ip, action: "passed",
-                               tls: event.tls, transport: event.transport, port: event.port)
+                               process: event.process, tls: event.tls, transport: event.transport, port: event.port)
         _ = control.publish(passed)
     }
 
@@ -181,31 +206,122 @@ final class Proxy: @unchecked Sendable {
         return .absent
     }
 
-    private func passThrough(_ client: Int32, to destination: sockaddr_storage) {
-        guard let origin = connectSocket(destination) else { return reset(client) }
-        let group = DispatchGroup()
-        for (source, target) in [(client, origin), (origin, client)] {
-            group.enter()
-            DispatchQueue.global().async {
-                var buffer = [UInt8](repeating: 0, count: 16384)
-                copying: while true {
-                    let count = read(source, &buffer, buffer.count)
-                    guard count > 0 else { break }
-                    var offset = 0
-                    while offset < count {
-                        let written = buffer.withUnsafeBytes { write(target, $0.baseAddress.map { $0 + offset }, count - offset) }
-                        guard written > 0 else { break copying }
-                        offset += written
+    private func passThrough(_ client: Int32, to destination: sockaddr_storage, report: FlowEvent? = nil) {
+        guard let origin = connectSocket(destination) else {
+            #if CONNECTION_DIAGNOSTICS
+                log.error("TCP flow reset: helper could not connect to origin")
+            #endif
+            return reset(client)
+        }
+        defer {
+            close(client)
+            close(origin)
+        }
+        var upload = RelayDirection()
+        var download = RelayDirection()
+        let announce = detailAnnouncer(report)
+        var firstReply = true
+        var lastReport = DispatchTime.now().uptimeNanoseconds
+        while !upload.finished || !download.finished {
+            var descriptors = [
+                pollfd(fd: client, events: upload.readEvent | download.writeEvent, revents: 0),
+                pollfd(fd: origin, events: download.readEvent | upload.writeEvent, revents: 0),
+            ]
+            for index in descriptors.indices where descriptors[index].events == 0 {
+                descriptors[index].fd = -1
+            }
+            let ready = poll(&descriptors, 2, 1000)
+            if ready < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                break
+            }
+            if ready > 0 {
+                guard upload.move(from: client, to: origin, input: descriptors[0].revents, output: descriptors[1].revents),
+                      download.move(from: origin, to: client, input: descriptors[1].revents, output: descriptors[0].revents)
+                else { break }
+                if firstReply, download.end > 0 {
+                    firstReply = false
+                    if let announce, let detail = ServerHello.describe(Array(download.buffer.prefix(download.end))) {
+                        announce(detail)
                     }
                 }
-                shutdown(target, SHUT_WR)
-                shutdown(source, SHUT_RD)
-                group.leave()
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now - lastReport >= 30_000_000_000 {
+                reportUsage(report, (upload.bytes, download.bytes))
+                upload.bytes = 0
+                download.bytes = 0
+                lastReport = now
             }
         }
-        group.wait()
-        close(client)
-        close(origin)
+        reportUsage(report, (upload.bytes, download.bytes))
+    }
+
+    private struct RelayDirection {
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        var offset = 0
+        var end = 0
+        var finished = false
+        var bytes: UInt64 = 0
+
+        var readEvent: Int16 {
+            !finished && offset == end ? Int16(POLLIN) : 0
+        }
+
+        var writeEvent: Int16 {
+            offset < end ? Int16(POLLOUT) : 0
+        }
+
+        mutating func move(from source: Int32, to target: Int32, input: Int16, output: Int16) -> Bool {
+            let fault = Int16(POLLERR | POLLNVAL)
+            let readable = Int16(POLLIN | POLLHUP)
+            if readEvent != 0, input & (readable | fault) != 0 {
+                let count = recv(source, &buffer, buffer.count, MSG_DONTWAIT)
+                if count == 0 {
+                    finished = true
+                    shutdown(target, SHUT_WR)
+                } else if count > 0 {
+                    offset = 0
+                    end = count
+                } else if errno != EAGAIN, errno != EINTR {
+                    return false
+                }
+            }
+            if writeEvent != 0, output & Int16(POLLOUT | POLLHUP | POLLERR | POLLNVAL) != 0 {
+                let written = buffer.withUnsafeBytes {
+                    send(target, $0.baseAddress.map { $0 + offset }, end - offset, MSG_DONTWAIT)
+                }
+                if written > 0 {
+                    offset += written
+                    bytes += UInt64(written)
+                } else if written == 0 || (errno != EAGAIN && errno != EINTR) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    /// Returns a callback that reports a flow's negotiated TLS session, or nil for unattributed flows.
+    private func detailAnnouncer(_ flow: FlowEvent?) -> (@Sendable (String) -> Void)? {
+        guard let flow else { return nil }
+        let control = control
+        return { detail in
+            var event = FlowEvent(app: flow.app, host: flow.host, ip: flow.ip, action: "detail")
+            event.detail = detail
+            _ = control.publish(event)
+        }
+    }
+
+    /// Sends bytes moved since the last report. Nothing is sent for empty or unattributed flows.
+    func reportUsage(_ flow: FlowEvent?, _ bytes: (up: UInt64, down: UInt64)) {
+        guard let flow, bytes.up + bytes.down > 0 else { return }
+        var event = FlowEvent(app: flow.app, host: flow.host, ip: flow.ip, action: "usage")
+        event.up = bytes.up
+        event.down = bytes.down
+        _ = control.publish(event)
     }
 }
 

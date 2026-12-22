@@ -1,12 +1,18 @@
 import Foundation
 import LocalAuthentication
 import Security
+#if CONNECTION_DIAGNOSTICS
+    import OSLog
+#endif
 
 private final class Store: @unchecked Sendable {
     private let queue = DispatchQueue(label: "org.mitmmyself.vault")
     private var handle: OpaquePointer?
     private var roots: String?
     private let pending = DispatchSemaphore(value: 128)
+    #if CONNECTION_DIAGNOSTICS
+        private let log = Logger(subsystem: "org.mitmmyself", category: "connection-diagnostics")
+    #endif
     deinit { vault_free(handle) }
 
     private var generation = 0
@@ -79,6 +85,12 @@ private final class Store: @unchecked Sendable {
         }
     }
 
+    /// Adds a connection row when its request is captured and remembers the row, so the end of the exchange finishes the same row.
+    private final class EarlyRow: @unchecked Sendable {
+        var id: Int64 = -1
+        var record: (String, Int64, String) -> Void = { _, _, _ in }
+    }
+
     private struct Exchange: @unchecked Sendable {
         let pointer: OpaquePointer
     }
@@ -94,18 +106,21 @@ private final class Store: @unchecked Sendable {
     }
 
     /// Relays an inspected connection on a background queue and saves its metadata.
-    func relay(owner: UUID, app: String, host: String, ip: String, port: UInt16, transport: String, bridgePort: UInt16, client: FileHandle,
+    func relay(owner: UUID, app: String, host: String, ip: String, port: UInt16, transport: String, bridgePort: UInt16, process: String, client: FileHandle,
                reply: @escaping @Sendable (Bool) -> Void)
     {
-        guard pending.wait(timeout: .now()) == .success else { return reply(false) }
-        queue.async {
+        guard pending.wait(timeout: .now()) == .success else {
+            #if CONNECTION_DIAGNOSTICS
+                log.error("HTTPS inspection rejected: vault work limit reached (128)")
+            #endif
+            return reply(false)
+        }
+        queue.async { () in
             guard self.owner == owner, let handle = self.handle,
                   let base = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                           appropriateFor: nil, create: true),
                   let roots = self.roots ?? writeSystemRoots(to: base),
-                  let pointer = app.withCString({ name in
-                      host.withCString { vault_prepare_https(handle, name, $0, port) }
-                  })
+                  let pointer = vault_prepare_https(handle, app, host, port, process)
             else {
                 client.closeFile()
                 self.pending.signal()
@@ -122,6 +137,14 @@ private final class Store: @unchecked Sendable {
                 self.pending.signal()
                 return reply(false)
             }
+            let early = EarlyRow()
+            early.record = { ip, hits, body in
+                self.queue.sync { () in
+                    guard generation == self.generation, historyGeneration == self.historyGeneration,
+                          let handle = self.handle else { return }
+                    early.id = vault_record_early(handle, app, host, ip, hits, body, process)
+                }
+            }
             let relay = UUID()
             self.activeRelays[relay] = cancellation.signal
             DispatchQueue.global().async {
@@ -133,9 +156,23 @@ private final class Store: @unchecked Sendable {
                             }
                         }
                     }
-                    guard let origin = connectTCP(ip: ip, port: port) else { return false }
+                    guard let origin = connectTCP(ip: ip, port: port) else {
+                        #if CONNECTION_DIAGNOSTICS
+                            self.log.error("HTTPS inspection failed: vault could not connect to origin")
+                        #endif
+                        return false
+                    }
                     defer { close(origin) }
-                    return roots.withCString { vault_relay_https(exchange.pointer, client.fileDescriptor, origin, $0) }
+                    let context = Unmanaged.passRetained(early)
+                    defer { context.release() }
+                    let seen: VaultRequestSeen = { context, address, hits, body in
+                        guard let context, let address, let body else { return }
+                        Unmanaged<EarlyRow>.fromOpaque(context).takeUnretainedValue()
+                            .record(String(cString: address), hits, String(cString: body))
+                    }
+                    return roots.withCString {
+                        vault_relay_https(exchange.pointer, client.fileDescriptor, origin, $0, seen, context.toOpaque())
+                    }
                 }()
                 client.closeFile()
                 if cancellation.peer >= 0 {
@@ -145,10 +182,10 @@ private final class Store: @unchecked Sendable {
                     self.activeRelays.removeValue(forKey: relay)
                     close(cancellation.signal)
                     if generation == self.generation, historyGeneration == self.historyGeneration,
-                       let handle = self.handle, !vault_save_https(handle, exchange.pointer)
+                       let handle = self.handle, !vault_save_https(handle, exchange.pointer, early.id)
                     {
                         _ = self.command("recordInspectionFailed", [
-                            "app": app, "host": host, "ip": ip, "proto": transport, "listed": "0",
+                            "app": app, "host": host, "ip": ip, "proto": transport, "listed": "0", "process": process,
                         ], handle: handle)
                     }
                     vault_free_https(exchange.pointer)
@@ -304,11 +341,35 @@ private final class Session: NSObject, VaultEndpoint {
         }
     }
 
-    func recordBlocked(_ app: String, host: String, ip: String, transport: String,
+    func recordBlocked(_ app: String, host: String, ip: String, transport: String, process: String,
                        reply: @escaping @Sendable (Bool) -> Void)
     {
         store.run("recordBlocked", ["app": app, "host": host, "ip": ip, "proto": transport,
-                                    "listed": "0"]) { reply($0 != nil) }
+                                    "listed": "0", "process": process]) { reply($0 != nil) }
+    }
+
+    func blockDomain(_ domain: String, reply: @escaping @Sendable (Data?) -> Void) {
+        guard domain.utf8.count <= 253 else { return reply(nil) }
+        authorize("Change blocked domains") { [store] allowed in
+            guard allowed else { return reply(nil) }
+            store.run("blockDomain", ["domain": domain], reply: reply)
+        }
+    }
+
+    func flowBody(_ id: UInt64, reply: @escaping @Sendable (Data?) -> Void) {
+        store.run("flowBody", ["id": String(id)], owner: self.id, reply: reply)
+    }
+
+    func recordDetail(_ app: String, host: String, ip: String, detail: String,
+                      reply: @escaping @Sendable (Bool) -> Void)
+    {
+        store.run("recordDetail", ["app": app, "host": host, "ip": ip, "detail": detail]) { reply($0 != nil) }
+    }
+
+    func recordUsage(_ app: String, up: UInt64, down: UInt64,
+                     reply: @escaping @Sendable (Bool) -> Void)
+    {
+        store.run("recordUsage", ["app": app, "up": String(up), "down": String(down)]) { reply($0 != nil) }
     }
 
     func replacements(reply: @escaping @Sendable (Data?) -> Void) {
@@ -341,7 +402,7 @@ private final class Session: NSObject, VaultEndpoint {
         }
     }
 
-    func relayHttps(_ app: String, host: String, ip: String, port: Int, transport: String, bridgePort: Int, client: FileHandle,
+    func relayHttps(_ app: String, host: String, ip: String, port: Int, transport: String, bridgePort: Int, process: String, client: FileHandle,
                     reply: @escaping @Sendable (Bool) -> Void)
     {
         guard (1 ... 65535).contains(port), app.utf8.count <= 512, host.utf8.count <= 253,
@@ -351,7 +412,7 @@ private final class Session: NSObject, VaultEndpoint {
             client.closeFile()
             return reply(false)
         }
-        store.relay(owner: id, app: app, host: host, ip: ip, port: UInt16(port), transport: transport, bridgePort: UInt16(clamping: bridgePort), client: client, reply: reply)
+        store.relay(owner: id, app: app, host: host, ip: ip, port: UInt16(port), transport: transport, bridgePort: UInt16(clamping: bridgePort), process: process, client: client, reply: reply)
     }
 
     func updateDomains(_ source: String, reply: @escaping @Sendable (Bool) -> Void) {
@@ -360,10 +421,10 @@ private final class Session: NSObject, VaultEndpoint {
     }
 
     func record(_ app: String, host: String, ip: String, transport: String,
-                listed: Bool, tls: Bool, reply: @escaping @Sendable (Bool) -> Void)
+                listed: Bool, tls: Bool, process: String, reply: @escaping @Sendable (Bool) -> Void)
     {
         store.run("record", ["app": app, "host": host, "ip": ip, "proto": transport,
-                             "listed": listed ? "1" : "0", "tls": tls ? "1" : "0"]) { reply($0 != nil) }
+                             "listed": listed ? "1" : "0", "tls": tls ? "1" : "0", "process": process]) { reply($0 != nil) }
     }
 
     func recordInspected(_ app: String, host: String, ip: String, transport: String,

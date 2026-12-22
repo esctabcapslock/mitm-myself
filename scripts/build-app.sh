@@ -25,41 +25,65 @@ exec 3>&1 >"$log_file" 2>&1
 trap finish_build EXIT
 
 local_build=false
-if [[ ${1:-} == --local ]]; then
-    shift
-    local_build=true
+ui_only=false
+export MITM_BUILD_CONDITION=STANDARD_BUILD
+for arg in "$@"; do
+    case "$arg" in
+        --dev)
+            local_build=true
+            app_name=mitm-myself-dev
+            export MITM_BUILD_CONDITION=CONNECTION_DIAGNOSTICS
+            ;;
+        --local) local_build=true ;;
+        --ui-only) ui_only=true; local_build=true ;;
+        *)
+            echo "Usage: scripts/build-app.sh [--local | --dev] [--ui-only]" >&2
+            exit 2
+            ;;
+    esac
+done
+if [[ "$local_build" == true ]]; then
     export VAULT_CLIENT_REQUIREMENT='@enclosing-app'
 else
     : "${VAULT_SERVICE_REQUIREMENT:?Set the code signing requirement for the vault service}"
 fi
-if (( $# )); then
-    echo "Usage: scripts/build-app.sh [--local]" >&2
-    exit 2
+existing="build/$app_name.app"
+if [[ "$ui_only" == true ]]; then
+    plist="$existing/Contents/Info.plist"
+    service="$existing/Contents/XPCServices/org.mitmmyself.Vault.xpc"
+    requirement=$(/usr/libexec/PlistBuddy -c 'Print :VaultServiceRequirement' "$plist" 2>/dev/null || true)
+    hash=$(codesign --display --verbose=4 "$service" 2>&1 | awk -F= '$1 == "CDHash" { print $2 }' || true)
+    if [[ ! "$hash" =~ ^[[:xdigit:]]{40}$ || "$requirement" != "cdhash H\"$hash\"" ]] ||
+        ! codesign --verify --deep --strict "$existing"; then
+        echo "Build the selected app variant without --ui-only first." >&2
+        exit 1
+    fi
+else
+    scripts/build-vault.sh
+    scripts/build-helper.sh
 fi
-app_name=mitm-myself
-scripts/build-vault.sh
-scripts/build-helper.sh
 staging=$(mktemp -d build/.app-staging.XXXXXX)
-bundle="$staging/mitm-myself.app"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/XPCServices" "$bundle/Contents/Resources"
-ditto build/mitm-myself-helper "$bundle/Contents/Resources/mitm-myself-helper"
-cargo build --release --locked -p mitm-myself-dashboard
-ditto target/release/mitm-myself-dashboard "$bundle/Contents/MacOS/mitm-myself"
-mkdir -p "$bundle/Contents/Frameworks"
-swiftc -O -swift-version 6 -target "$(uname -m)-apple-macos13.0" -emit-library \
-    -module-cache-path build/module-cache macos/Vault/{Protocol,Client}.swift \
-    macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,InspectionModel,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift \
-    -o "$bundle/Contents/Frameworks/libVaultBridge.dylib"
-ditto build/org.mitmmyself.Vault.xpc "$bundle/Contents/XPCServices/org.mitmmyself.Vault.xpc"
-if [[ "$local_build" == true ]]; then
-    service="$bundle/Contents/XPCServices/org.mitmmyself.Vault.xpc"
-    codesign --force --sign - "$service"
-    hash=$(codesign --display --verbose=4 "$service" 2>&1 | awk -F= '$1 == "CDHash" { print $2 }')
-    [[ "$hash" =~ ^[[:xdigit:]]{40}$ ]]
-    export VAULT_SERVICE_REQUIREMENT="cdhash H\"$hash\""
-fi
-ditto macos/App/Resources "$bundle/Contents/Resources"
-python3 - "$bundle/Contents/Info.plist" build/helper-build-id <<'PY'
+bundle="$staging/$app_name.app"
+if [[ "$ui_only" == true ]]; then
+    ditto "$existing" "$bundle"
+else
+    mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/XPCServices" "$bundle/Contents/Resources"
+    ditto build/mitm-myself-helper "$bundle/Contents/Resources/mitm-myself-helper"
+    mkdir -p "$bundle/Contents/Frameworks"
+    swiftc -O -swift-version 6 -target "$(uname -m)-apple-macos13.0" -emit-library \
+        -module-cache-path build/module-cache macos/Vault/{Protocol,Client}.swift \
+        macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,InspectionModel,NodeTrust,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift \
+        -o "$bundle/Contents/Frameworks/libVaultBridge.dylib"
+    ditto build/org.mitmmyself.Vault.xpc "$bundle/Contents/XPCServices/org.mitmmyself.Vault.xpc"
+    if [[ "$local_build" == true ]]; then
+        service="$bundle/Contents/XPCServices/org.mitmmyself.Vault.xpc"
+        codesign --force --sign - "$service"
+        hash=$(codesign --display --verbose=4 "$service" 2>&1 | awk -F= '$1 == "CDHash" { print $2 }')
+        [[ "$hash" =~ ^[[:xdigit:]]{40}$ ]]
+        export VAULT_SERVICE_REQUIREMENT="cdhash H\"$hash\""
+    fi
+    ditto macos/App/Resources "$bundle/Contents/Resources"
+    python3 - "$bundle/Contents/Info.plist" build/helper-build-id <<'PY'
 from datetime import datetime, timezone
 import json
 import os
@@ -86,8 +110,13 @@ with open(sys.argv[1], "wb") as output:
         "VaultServiceRequirement": os.environ["VAULT_SERVICE_REQUIREMENT"],
     }, output)
 PY
+    if [[ "$local_build" == true ]]; then
+        codesign --force --sign - "$bundle/Contents/Frameworks/libVaultBridge.dylib"
+    fi
+fi
+cargo build --release --locked -p mitm-myself-dashboard
+ditto target/release/mitm-myself-dashboard "$bundle/Contents/MacOS/mitm-myself"
 if [[ "$local_build" == true ]]; then
-    codesign --force --sign - "$bundle/Contents/Frameworks/libVaultBridge.dylib"
     codesign --force --sign - "$bundle"
     codesign --verify --deep --strict "$bundle"
 fi

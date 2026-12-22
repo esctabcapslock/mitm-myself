@@ -146,7 +146,9 @@ func findClientSocket(local: Endpoint, udpRemote: Endpoint? = nil, excluding: pi
     return udpClient
 }
 
-/// The signing identifier of a running process, or "Unknown app".
+let unknownAppIdentifier = "Unknown app"
+
+/// The signing identifier of a running process, or the unknown app marker.
 func appIdentifier(pid: pid_t) -> String {
     var code: SecCode?
     var staticCode: SecStaticCode?
@@ -157,8 +159,48 @@ func appIdentifier(pid: pid_t) -> String {
           SecCodeCopySigningInformation(staticCode, [], &info) == errSecSuccess,
           let identifier = (info as? [String: Any])?[kSecCodeInfoIdentifier as String] as? String,
           !identifier.isEmpty, identifier.utf8.count <= 512
-    else { return "Unknown app" }
+    else { return unknownAppIdentifier }
     return identifier
+}
+
+/// Captures process data while the socket owner is still known.
+func flowProcess(_ client: ClientSocket?, identifier: String) -> String? {
+    var data: [String: String] = [:]
+    if let client {
+        let pid = client.pid
+        data["pid"] = String(pid)
+        if identifier != unknownAppIdentifier {
+            data["signingId"] = identifier
+        }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        if proc_pidpath(pid, &path, UInt32(path.count)) > 0 {
+            let executable = String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            data["executable"] = executable
+            if let app = executable.range(of: ".app/", options: .caseInsensitive) {
+                let bundlePath = String(executable[..<app.upperBound])
+                data["bundleId"] = Bundle(path: bundlePath)?.bundleIdentifier
+            }
+        }
+        var info = proc_bsdshortinfo()
+        if proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdshortinfo>.size)) > 0,
+           info.pbsi_ppid > 0
+        {
+            let parent = pid_t(info.pbsi_ppid)
+            data["parent"] = reportedAppIdentifier(unknownAppIdentifier, pid: parent)
+        }
+    }
+    guard let encoded = try? JSONEncoder().encode(data), encoded.count <= 8192 else { return nil }
+    return String(decoding: encoded, as: UTF8.self)
+}
+
+/// A display fallback for sockets whose owner has no signing identifier.
+func reportedAppIdentifier(_ identifier: String, pid: pid_t) -> String {
+    guard identifier == unknownAppIdentifier else { return identifier }
+    var name = [CChar](repeating: 0, count: 256)
+    let length = proc_name(pid, &name, UInt32(name.count))
+    guard length > 0 else { return "PID \(pid)" }
+    let process = String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    return "\(process) (PID \(pid))"
 }
 
 /// Includes enclosing app bundles for browser and other nested helper processes.

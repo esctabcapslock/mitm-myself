@@ -19,6 +19,11 @@ final class TunnelUDP {
         let first: TunnelDatagram
         let descriptor: Int32
         var lastActivity: UInt64
+        /// Set for flows that belong to a known app; its bytes are reported as usage.
+        var report: FlowEvent?
+        var up: UInt64 = 0
+        var down: UInt64 = 0
+        var lastReport: UInt64
     }
 
     private let proxy: Proxy
@@ -48,6 +53,7 @@ final class TunnelUDP {
         }
         if var flow = flows[key] {
             _ = send(flow.descriptor, packet.payload, packet.payload.count, 0)
+            flow.up += UInt64(packet.payload.count)
             flow.lastActivity = now
             flows[key] = flow
             return
@@ -60,18 +66,18 @@ final class TunnelUDP {
             pending[key] = entry
         case let .http3(host):
             switch proxy.datagramAction(packet, host: host) {
-            case .forward:
-                forward(entry, key: key, now: now)
+            case let .forward(report):
+                forward(entry, key: key, now: now, report: report)
             case .block:
                 if blocked.count < 256 {
                     blocked[key] = now
                 }
             case let .inspect(event):
                 if let descriptor = inspectionSocket(event) {
-                    start(entry, key: key, now: now, descriptor: descriptor)
+                    start(entry, key: key, now: now, descriptor: descriptor, report: event)
                 } else {
                     proxy.reportUninspectedDatagram(event)
-                    forward(entry, key: key, now: now)
+                    forward(entry, key: key, now: now, report: event)
                 }
             }
         default:
@@ -89,6 +95,7 @@ final class TunnelUDP {
         var bytes = [UInt8](repeating: 0, count: mtu)
         for (key, var flow) in flows {
             if now - flow.lastActivity >= 60_000_000_000 {
+                proxy.reportUsage(flow.report, (flow.up, flow.down))
                 close(flow.descriptor)
                 flows.removeValue(forKey: key)
                 continue
@@ -97,25 +104,36 @@ final class TunnelUDP {
                 let count = recv(flow.descriptor, &bytes, bytes.count, MSG_DONTWAIT)
                 guard count >= 0 else { break }
                 flow.lastActivity = now
+                flow.down += UInt64(count)
                 if let packet = flow.first.reply(Array(bytes.prefix(count)), mtu: mtu) {
                     writePacket(packet)
                 }
+            }
+            // Long flows report every 30 seconds.
+            if now - flow.lastReport >= 30_000_000_000 {
+                proxy.reportUsage(flow.report, (flow.up, flow.down))
+                flow.up = 0
+                flow.down = 0
+                flow.lastReport = now
             }
             flows[key] = flow
         }
     }
 
-    private func forward(_ entry: Pending, key: Key, now: UInt64) {
+    private func forward(_ entry: Pending, key: Key, now: UInt64, report: FlowEvent? = nil) {
         let address = storage(key.destination, v6: entry.first.isIPv6)
         guard let descriptor = Self.connectDatagram(address) else { return }
-        start(entry, key: key, now: now, descriptor: descriptor)
+        start(entry, key: key, now: now, descriptor: descriptor, report: report)
     }
 
-    private func start(_ entry: Pending, key: Key, now: UInt64, descriptor: Int32) {
+    private func start(_ entry: Pending, key: Key, now: UInt64, descriptor: Int32, report: FlowEvent? = nil) {
+        var sent: UInt64 = 0
         for datagram in entry.datagrams {
             _ = send(descriptor, datagram, datagram.count, 0)
+            sent += UInt64(datagram.count)
         }
-        flows[key] = Flow(first: entry.first, descriptor: descriptor, lastActivity: now)
+        flows[key] = Flow(first: entry.first, descriptor: descriptor, lastActivity: now,
+                          report: report, up: sent, lastReport: now)
     }
 
     private func inspectionSocket(_ event: FlowEvent) -> Int32? {

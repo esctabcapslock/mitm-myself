@@ -5,12 +5,18 @@ struct FlowEvent: Codable {
     let app: String
     let host: String
     let ip: String
-    /// "blocked", "passed", or "relay" (a socket travels with the message).
+    /// "blocked", "passed", "usage" (bytes moved), "detail" (negotiated TLS session), or "relay" (a socket travels with the message).
     let action: String
+    var process: String? = nil
     var tls: Bool? = nil
     var transport: String? = nil
     var port: UInt16? = nil
     var bridgePort: UInt16? = nil
+    /// Bytes sent and received, set only on a "usage" event when a flow closes.
+    var up: UInt64? = nil
+    var down: UInt64? = nil
+    /// Protocol and cipher, set only on a "detail" event.
+    var detail: String? = nil
 }
 
 /// Lists the dashboard sends to the helper. A missing list is left unchanged.

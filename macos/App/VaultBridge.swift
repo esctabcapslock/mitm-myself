@@ -28,6 +28,19 @@ private final class VaultBridge: @unchecked Sendable {
             requestAccount(operation, data: data, reply: reply)
             return
         }
+        if operation == 28 {
+            Task { @MainActor in
+                self.startMonitoringLink()
+                await reply(self.lists.blockDomain(String(decoding: data, as: UTF8.self)))
+            }
+            return
+        }
+        if [27, 30, 31].contains(operation) {
+            Task { @MainActor in
+                await self.requestInspection(operation, data: data, reply: reply)
+            }
+            return
+        }
         if (20 ... 22).contains(operation) {
             Task { @MainActor in
                 self.startMonitoringLink()
@@ -76,6 +89,9 @@ private final class VaultBridge: @unchecked Sendable {
                 }
             }
         case 6: endpoint.clearHistory { reply($0 ? Data([1]) : nil) }
+        case 29:
+            guard let id = UInt64(String(decoding: data, as: UTF8.self)) else { return reply(nil) }
+            endpoint.flowBody(id, reply: reply)
         default: reply(nil)
         }
     }
@@ -166,10 +182,13 @@ private final class VaultBridge: @unchecked Sendable {
         case 13: await inspection.manageCertificate(.rotate, openAfterSaving: false)
         case 14: await inspection.manageCertificate(.remove, openAfterSaving: false)
         case 15: inspection.setEnabled(data.first == 1)
-        case 16: inspection.openKeychainAccess()
+        case 16: inspection.trustCertificate()
         case 17: await inspection.chooseApps()
         case 18: inspection.removeApp(String(decoding: data, as: UTF8.self))
         case 19: await inspection.saveExceptions()
+        case 30: inspection.setNodeTrust(data.first == 1)
+        case 31: inspection.setUvTrust(data.first == 1)
+        case 27: await inspection.excludeApp(String(decoding: data, as: UTF8.self))
         default: break
         }
         reply(inspection.state())

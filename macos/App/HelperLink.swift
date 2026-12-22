@@ -23,6 +23,7 @@ private final class OneShot: @unchecked Sendable {
 final class HelperLink: @unchecked Sendable {
     private let client: VaultClient
     private let lock = NSLock()
+    private let packetTotalsRequest = DispatchSemaphore(value: 1)
     private var socketDescriptor: Int32?
     private var blocked: [String]?
     private var inspectionExceptions: [String]?
@@ -43,9 +44,14 @@ final class HelperLink: @unchecked Sendable {
         self.onPacketTotals = onPacketTotals
     }
 
-    func setBlocked(_ names: [String]) {
-        lock.withLock { blocked = names }
-        sendConfig()
+    @discardableResult
+    func setBlocked(_ names: [String]) -> Bool {
+        lock.withLock {
+            blocked = names
+            let message = ConfigMessage(blocked: names, inspected: nil)
+            guard let socketDescriptor, let data = try? JSONEncoder().encode(message) else { return false }
+            return send(data, on: socketDescriptor)
+        }
     }
 
     func configureInspection(exceptions: [String]?) {
@@ -58,10 +64,14 @@ final class HelperLink: @unchecked Sendable {
     }
 
     func requestPacketTotals() {
-        lock.withLock {
-            let request = ConfigMessage(blocked: nil, inspected: nil, requestPacketTotals: true)
-            if let socketDescriptor, let data = try? JSONEncoder().encode(request) {
-                _ = sendMessage(data, on: socketDescriptor)
+        guard packetTotalsRequest.wait(timeout: .now()) == .success else { return }
+        DispatchQueue.global().async {
+            defer { self.packetTotalsRequest.signal() }
+            self.lock.withLock {
+                let request = ConfigMessage(blocked: nil, inspected: nil, requestPacketTotals: true)
+                if let descriptor = self.socketDescriptor, let data = try? JSONEncoder().encode(request) {
+                    _ = self.send(data, on: descriptor)
+                }
             }
         }
     }
@@ -71,8 +81,16 @@ final class HelperLink: @unchecked Sendable {
             let message = ConfigMessage(blocked: blocked, inspected: [], inspectionExceptions: inspectionExceptions,
                                         requestBuildIdentifier: requestBuildIdentifier, monitoring: monitoring)
             guard let socketDescriptor, let data = try? JSONEncoder().encode(message) else { return }
-            _ = sendMessage(data, on: socketDescriptor)
+            _ = send(data, on: socketDescriptor)
         }
+    }
+
+    private func send(_ data: Data, on descriptor: Int32) -> Bool {
+        guard sendMessage(data, on: descriptor) else {
+            shutdown(descriptor, SHUT_RDWR)
+            return false
+        }
+        return true
     }
 
     /// Reconnects every two seconds until cancelled.
@@ -106,6 +124,11 @@ final class HelperLink: @unchecked Sendable {
         }
         var enabled: Int32 = 1
         setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        guard setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            close(descriptor)
+            return nil
+        }
         return descriptor
     }
 
@@ -143,16 +166,22 @@ final class HelperLink: @unchecked Sendable {
         switch event.action {
         case "blocked":
             client.endpoint(onError: { _ in })?
-                .recordBlocked(event.app, host: event.host, ip: event.ip, transport: transport) { _ in }
+                .recordBlocked(event.app, host: event.host, ip: event.ip, transport: transport, process: event.process ?? "") { _ in }
         case "passed":
             client.endpoint(onError: { _ in })?
-                .record(event.app, host: event.host, ip: event.ip, transport: transport, listed: false, tls: event.tls == true) { _ in }
+                .record(event.app, host: event.host, ip: event.ip, transport: transport, listed: false, tls: event.tls == true, process: event.process ?? "") { _ in }
+        case "detail":
+            client.endpoint(onError: { _ in })?
+                .recordDetail(event.app, host: event.host, ip: event.ip, detail: event.detail ?? "") { _ in }
+        case "usage":
+            client.endpoint(onError: { _ in })?
+                .recordUsage(event.app, up: event.up ?? 0, down: event.down ?? 0) { _ in }
         case "relay":
             guard let descriptor else { return }
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             let release = OneShot { handle.closeFile() }
             guard let vault = client.endpoint(onError: { _ in release.run() }) else { return release.run() }
-            vault.relayHttps(event.app, host: event.host, ip: event.ip, port: Int(event.port ?? 443), transport: transport, bridgePort: Int(event.bridgePort ?? 0), client: handle) { _ in release.run() }
+            vault.relayHttps(event.app, host: event.host, ip: event.ip, port: Int(event.port ?? 443), transport: transport, bridgePort: Int(event.bridgePort ?? 0), process: event.process ?? "", client: handle) { _ in release.run() }
         default:
             descriptor.map { _ = close($0) }
         }
