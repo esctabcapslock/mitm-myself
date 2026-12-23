@@ -9,7 +9,7 @@ brotli-decompressor = "6.4.2"
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3-quinn = "0.0.12"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1", "http2"] }
