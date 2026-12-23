@@ -8,7 +8,7 @@ crate-type = ["rlib", "staticlib"]
 brotli-decompressor = "6.4.2"
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-h3 = "0.0.8"
+h3 = "0.0.9"
 h3-quinn = "0.0.10"
 http = "1"
 http-body-util = "0.1"
