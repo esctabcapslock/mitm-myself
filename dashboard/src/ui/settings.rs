@@ -54,9 +54,11 @@ pub fn menu(
     let mut changed = false;
     ui.menu_button(title, |ui| {
         ui.set_min_width(260.0);
+        ui.add_space(2.0);
         ui.label(RichText::new(text("Theme")).small().color(muted));
+        ui.add_space(2.0);
         let current = ui.ctx().options(|options| options.theme_preference);
-        if let Some(choice) = components::segmented(
+        if let Some(choice) = components::segmented_fill(
             ui,
             current,
             &[
@@ -69,7 +71,8 @@ pub fn menu(
         }
         ui.add_space(theme::GAP);
         ui.label(RichText::new(text("Language")).small().color(muted));
-        if let Some(choice) = components::segmented(
+        ui.add_space(2.0);
+        if let Some(choice) = components::segmented_fill(
             ui,
             *language,
             &[

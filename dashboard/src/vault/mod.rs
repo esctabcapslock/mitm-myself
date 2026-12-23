@@ -58,6 +58,11 @@ enum Operation {
     FlowBody = 29,
     SetNodeTrust = 30,
     SetUvTrust = 31,
+    SetPythonTrust = 32,
+    ChooseCertifi = 33,
+    RemoveCertifi = 34,
+    AddCertifiPath = 35,
+    RevealVaultReport = 36,
 }
 
 /// What a connection row asks for; applied after the list is drawn.
@@ -66,6 +71,7 @@ enum RowAction {
     Copy(String),
     Block(String),
     Exclude(String),
+    Filter(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,7 +101,13 @@ impl Operation {
         (Self::InspectionStatus as u32..Self::LoadList as u32).contains(&(self as u32))
             || matches!(
                 self,
-                Self::ExcludeApp | Self::SetNodeTrust | Self::SetUvTrust
+                Self::ExcludeApp
+                    | Self::SetNodeTrust
+                    | Self::SetUvTrust
+                    | Self::SetPythonTrust
+                    | Self::ChooseCertifi
+                    | Self::RemoveCertifi
+                    | Self::AddCertifiPath
             )
     }
 
@@ -104,11 +116,30 @@ impl Operation {
     }
 }
 
+/// First line of the history reply when the vault process restarted, locked; JSON follows.
+const VAULT_RESTARTED: &[u8] = b"vault-restarted\n";
+
+/// Why the vault process stopped.
 #[derive(Deserialize)]
+struct VaultExit {
+    reason: String,
+    report: Option<String>,
+}
+
+/// A Python environment whose certifi bundle points at the Python CA bundle.
+#[derive(Clone, Deserialize)]
+struct CertifiEntry {
+    path: String,
+    name: String,
+    status: String,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InspectionState {
     has_certificate: bool,
-    public_certificate: Option<String>,
+    #[serde(default)]
+    certificate_outdated: bool,
     trust: String,
     enabled: bool,
     #[serde(default)]
@@ -117,6 +148,14 @@ struct InspectionState {
     node_state: String,
     #[serde(default)]
     node_target: String,
+    #[serde(default)]
+    python_trust: bool,
+    #[serde(default)]
+    python_state: String,
+    #[serde(default)]
+    python_target: String,
+    #[serde(default)]
+    certifi: Vec<CertifiEntry>,
     #[serde(default)]
     uv_trust: bool,
     #[serde(default)]
@@ -140,7 +179,7 @@ struct ListReply {
 
 const LIST_KINDS: [(u8, usize); 3] = [(0, 65536), (1, 65536), (2, 8192)];
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct InspectionApp {
     id: String,
     name: String,
@@ -345,7 +384,7 @@ pub struct Vault {
     unlocked: bool,
     history: Option<Snapshot>,
     refresh_at: Instant,
-    history_app: Option<String>,
+    history_filter: String,
     history_limit: usize,
     /// Connection whose details are open, and its loaded request text.
     expanded: Option<u64>,
@@ -358,6 +397,12 @@ pub struct Vault {
     inspection_pending: bool,
     inspection_refresh_at: Instant,
     confirm_certificate: Option<Operation>,
+    /// Set when the vault process stopped unexpectedly, until it is unlocked again.
+    vault_exit: Option<VaultExit>,
+    /// Path typed or pasted to add a certifi environment.
+    certifi_path: String,
+    /// The finder command copied last, shown as copied for a moment.
+    certifi_copied: Option<(usize, Instant)>,
     show_password: bool,
     enroll_touch_id: bool,
     touch_id_enabled: bool,
@@ -401,7 +446,7 @@ impl Vault {
             unlocked: false,
             history: None,
             refresh_at: Instant::now(),
-            history_app: None,
+            history_filter: String::new(),
             history_limit: HISTORY_PAGE_SIZE,
             expanded: None,
             details_enlarged: false,
@@ -413,6 +458,9 @@ impl Vault {
             inspection_pending: false,
             inspection_refresh_at: Instant::now(),
             confirm_certificate: None,
+            vault_exit: None,
+            certifi_path: String::new(),
+            certifi_copied: None,
             show_password: false,
             enroll_touch_id: false,
             touch_id_enabled: false,
@@ -621,6 +669,9 @@ impl Vault {
             }
             Operation::TouchId | Operation::UnlockEnroll => {
                 self.unlocked = data.is_some();
+                if self.unlocked {
+                    self.vault_exit = None;
+                }
                 let result: Option<Unlocked> =
                     data.and_then(|value| serde_json::from_slice(&value).ok());
                 if let Some(result) = result {
@@ -661,6 +712,23 @@ impl Vault {
                 .to_owned();
                 recheck = true;
             }
+            Operation::History
+                if data
+                    .as_deref()
+                    .is_some_and(|data| data.starts_with(VAULT_RESTARTED)) =>
+            {
+                // The vault process ended and came back locked; the app already stopped
+                // inspection, so connections pass through until it is unlocked again.
+                self.reset_unlocked_state();
+                let detail = data
+                    .as_deref()
+                    .map_or(&[][..], |data| &data[VAULT_RESTARTED.len()..]);
+                self.vault_exit = Some(serde_json::from_slice(detail).unwrap_or(VaultExit {
+                    reason: String::new(),
+                    report: None,
+                }));
+                recheck = true;
+            }
             Operation::History => {
                 self.refresh_at = Instant::now() + Duration::from_secs(2);
                 if let Some(data) = data {
@@ -671,22 +739,10 @@ impl Vault {
                     }
                 }
             }
-            Operation::Lock if data.is_some() => {
-                self.unlocked = false;
-                self.history = None;
-                self.history_app = None;
-                self.close_connection();
-                self.history_limit = HISTORY_PAGE_SIZE;
-                self.access = None;
-                self.inspection = None;
-                self.list_loaded = false;
-                self.list_draft.clear();
-                self.blocked_list = None;
-                self.list_status.clear();
-            }
+            Operation::Lock if data.is_some() => self.reset_unlocked_state(),
             Operation::ClearHistory if data.is_some() => {
                 self.history = Some(Snapshot::default());
-                self.history_app = None;
+                self.history_filter.clear();
                 self.close_connection();
                 self.history_limit = HISTORY_PAGE_SIZE;
                 self.refresh_at = Instant::now();
@@ -694,6 +750,69 @@ impl Vault {
             _ => {}
         }
         recheck
+    }
+
+    /// A warning on the lock screen after the vault process stopped, with the reason found.
+    fn vault_exit_ui(&mut self, ui: &mut egui::Ui, width: f32) {
+        let Some(exit) = &self.vault_exit else {
+            return;
+        };
+        let colors = theme::palette(ui);
+        let warning = Tone::Warning.color(colors);
+        let mut reveal = None;
+        egui::Frame::new()
+            .stroke(egui::Stroke::new(1.0, warning))
+            .corner_radius(theme::RADIUS_SMALL)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width(width - 22.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {}",
+                        icons::WARNING,
+                        self.text("The vault stopped unexpectedly and was locked. Connections pass through uninspected until you unlock it.")
+                    ))
+                    .color(warning),
+                );
+                if !exit.reason.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(self.text("Reason")).small().strong());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&exit.reason).small().monospace(),
+                        )
+                        .selectable(true),
+                    );
+                }
+                if let Some(report) = &exit.report {
+                    ui.add_space(4.0);
+                    if ui
+                        .button(self.labeled(icons::FILE_TEXT, "Show Crash Report"))
+                        .clicked()
+                    {
+                        reveal = Some(report.clone());
+                    }
+                }
+            });
+        ui.add_space(GAP);
+        if let Some(report) = reveal {
+            self.send(Operation::RevealVaultReport, report.as_bytes());
+        }
+    }
+
+    /// Forgets everything that needs the vault unlocked.
+    fn reset_unlocked_state(&mut self) {
+        self.unlocked = false;
+        self.history = None;
+        self.history_filter.clear();
+        self.close_connection();
+        self.history_limit = HISTORY_PAGE_SIZE;
+        self.access = None;
+        self.inspection = None;
+        self.list_loaded = false;
+        self.list_draft.clear();
+        self.blocked_list = None;
+        self.list_status.clear();
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -862,6 +981,7 @@ impl Vault {
                                         ui.label(egui::RichText::new(subtitle).color(muted));
                                     });
                                     ui.add_space(GAP);
+                                    self.vault_exit_ui(ui, width);
                                     if touch_id && !setup {
                                         if components::primary_button(
                                             ui,

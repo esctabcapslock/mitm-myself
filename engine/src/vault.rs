@@ -413,11 +413,17 @@ impl Vault {
                     _ if v.get("tls").and_then(|value| value.as_str()) == Some("1") => "tls",
                     _ => "observed",
                 };
+                // A failure the engine could not record, such as an unreachable server.
+                let reason = v
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| name == "recordInspectionFailed" && !reason.is_empty())
+                    .map(|reason| clipped(reason, 200));
                 let id = self.record_flow(
                     fields,
                     hits,
                     state,
-                    None,
+                    reason.as_deref(),
                     None,
                     v.get("process").and_then(Value::as_str).unwrap_or(""),
                 )?;
@@ -588,8 +594,12 @@ pub const HELLO_PREVIEW: &str = "TLS ClientHello from the app (hex)";
 /// Detail markers for ECH outcomes; the dashboard looks for these to explain them.
 pub const ECH_ACCEPTED: &str = "ECH accepted, outer name";
 pub const ECH_GREASE: &str = "GREASE ECH";
-/// The vault's own origin session does not use ECH yet.
+/// The app used ECH, but the server publishes no ECH key, so its name went out unencrypted.
 pub const ECH_PLAIN_ORIGIN: &str = "server leg without ECH";
+/// The connection to the server used the server's ECH key.
+pub const ECH_TO_SERVER: &str = "ECH to server";
+/// The server proved its public name and declined ECH.
+pub const ECH_DECLINED: &str = "server declined ECH";
 /// Failure reason prefix for a name that only ECH decryption revealed and that is blocked.
 pub const ECH_BLOCKED: &str = "Blocked after ECH";
 
@@ -630,8 +640,15 @@ impl HttpsExchange {
             return false;
         };
         let inspection = &ready.inspection;
-        let Ok(peer) = origin.peer_addr() else {
-            return false;
+        let peer = match origin.peer_addr() {
+            Ok(peer) => peer,
+            Err(error) => {
+                self.failure = Some(clipped(
+                    &format!("the server connection ended before the relay started ({error})"),
+                    200,
+                ));
+                return false;
+            }
         };
         let ip = peer.ip().to_string();
         self.origin_ip = Some(ip.clone());
@@ -660,6 +677,7 @@ impl HttpsExchange {
             crate::https::Server {
                 ech: ready.ech.as_ref(),
                 issue: &mut issue,
+                origin_ech: &crate::https_record::ech_config,
             },
             ca_bundle,
             |request, partial| {
@@ -706,7 +724,10 @@ impl HttpsExchange {
         self.host = named.into_inner();
         if blocked.get() {
             self.blocked = true;
-            self.failure = Some(format!("{ECH_BLOCKED}: {} is on your blocklist", self.host));
+            self.failure = Some(clipped(
+                &format!("{ECH_BLOCKED}: {} is on your blocklist", self.host),
+                200,
+            ));
             return false;
         }
         match result {
@@ -726,14 +747,28 @@ impl HttpsExchange {
                 if transfer.refused.is_some() {
                     detail.push_str(" · some requests refused");
                 }
+                let app_ech = matches!(transfer.ech, crate::tls::Ech::Accepted { .. });
                 match transfer.ech {
                     crate::tls::Ech::Accepted { outer } => {
-                        detail.push_str(&format!(" · {ECH_ACCEPTED} {outer} · {ECH_PLAIN_ORIGIN}"));
+                        detail.push_str(&format!(" · {ECH_ACCEPTED} {outer}"));
                     }
                     crate::tls::Ech::Grease => detail.push_str(&format!(" · {ECH_GREASE}")),
                     crate::tls::Ech::NotOffered => {}
                 }
-                self.detail = Some(detail);
+                match transfer.origin_ech {
+                    crate::tls::OriginEch::Accepted | crate::tls::OriginEch::AcceptedOnRetry => {
+                        detail.push_str(&format!(" · {ECH_TO_SERVER}"));
+                    }
+                    crate::tls::OriginEch::Declined => {
+                        detail.push_str(&format!(" · {ECH_DECLINED}"));
+                    }
+                    crate::tls::OriginEch::Unavailable if app_ech => {
+                        detail.push_str(&format!(" · {ECH_PLAIN_ORIGIN}"));
+                    }
+                    crate::tls::OriginEch::Unavailable => {}
+                }
+                // The stored detail is bounded; a long outer name must not lose the row.
+                self.detail = Some(clipped(&detail, 200));
                 true
             }
             Err(error) => {
@@ -812,15 +847,15 @@ impl HttpsExchange {
             }
             self.detail = Some(detail);
         } else if let (Ok(()), Some(reason)) = (&result, refused) {
-            self.failure = Some(format!("HTTP/3: {reason}"));
+            self.failure = Some(clipped(&format!("HTTP/3: {reason}"), 200));
             return false;
         }
         if let Err(error) = &result {
-            let reason = clipped(&error.to_string(), 200);
+            // Clipped with its prefix, since a longer text is refused when it is saved.
             if observed {
-                self.detail = Some(format!("HTTP/3 · stopped: {reason}"));
+                self.detail = Some(clipped(&format!("HTTP/3 · stopped: {error}"), 200));
             }
-            self.failure = Some(format!("HTTP/3: {reason}"));
+            self.failure = Some(clipped(&format!("HTTP/3: {error}"), 200));
         }
         result.is_ok()
     }
@@ -835,6 +870,13 @@ impl HttpsExchange {
                 vault.query(
                     "UPDATE flows SET detail=nullif(?,'') WHERE id=?",
                     &[detail, &early_id.to_string()],
+                )?;
+            }
+            // Later HTTP/2 requests can match after the row was added.
+            if let Some((_, Some(hits))) = &self.observed {
+                vault.query(
+                    "UPDATE flows SET hits=? WHERE id=?",
+                    &[&hits.to_string(), &early_id.to_string()],
                 )?;
             }
             if self.usage != (0, 0) {
@@ -860,10 +902,12 @@ impl HttpsExchange {
             return Ok(());
         }
         if self.observed.is_none() {
-            // A failed inspection is kept with its reason, so the list can explain it.
-            let (Some(reason), Some(ip)) = (&self.failure, &self.origin_ip) else {
+            // A failed inspection is kept with its reason, so the list can explain it. The
+            // address is unknown when the relay could not start.
+            let Some(reason) = &self.failure else {
                 return Err(());
             };
+            let ip = self.origin_ip.as_deref().unwrap_or("");
             vault.expire()?;
             vault.record_flow(
                 [&self.app, &self.host, ip, self.transport, "0"],
@@ -925,6 +969,41 @@ pub unsafe extern "C" fn vault_prepare_https(
         })
 }
 
+/// The message and place of a panic, which ends the process (`panic = "abort"`).
+fn panic_reason(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let message = info
+        .payload()
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| info.payload().downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".to_owned());
+    let place = info
+        .location()
+        .map(|location| format!(" at {}:{}", location.file(), location.line()))
+        .unwrap_or_default();
+    clipped(&format!("{message}{place}"), 500)
+}
+
+/// Writes the reason for a panic to `path` before the process ends, so the app can show why
+/// the vault stopped.
+///
+/// # Safety
+/// `path` must be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn vault_record_panics(path: *const c_char) {
+    if path.is_null() {
+        return;
+    }
+    let Ok(path) = CStr::from_ptr(path).to_str().map(std::path::PathBuf::from) else {
+        return;
+    };
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::write(&path, panic_reason(info));
+        previous(info);
+    }));
+}
+
 /// # Safety
 /// Pass an exclusive exchange and live connected TCP descriptors. A non-null CA bundle
 /// path must be NUL-terminated and must exclude the inspection CA. A callback, if given,
@@ -946,8 +1025,16 @@ pub unsafe extern "C" fn vault_relay_https(
             .try_clone_to_owned()
             .map(TcpStream::from)
     };
-    let (Ok(client), Ok(origin)) = (duplicate(client), duplicate(origin)) else {
-        return false;
+    let (client, origin) = match (duplicate(client), duplicate(origin)) {
+        (Ok(client), Ok(origin)) => (client, origin),
+        (Err(error), _) | (_, Err(error)) => {
+            // Usually the process ran out of file descriptors.
+            exchange.failure = Some(clipped(
+                &format!("could not open the connection ({error})"),
+                200,
+            ));
+            return false;
+        }
     };
     let bundle = (!ca_bundle.is_null()).then(|| CStr::from_ptr(ca_bundle));
     exchange.relay(
@@ -1416,7 +1503,7 @@ mod tests {
             host: "example.org".into(),
             port: 443,
             ready: None,
-            observed: None,
+            observed: Some(("192.0.2.1".into(), Some(3))),
             blocked: false,
             transport: "TCP",
             usage: (5, 9),
@@ -1427,10 +1514,10 @@ mod tests {
         };
         exchange.save(&mut vault, id).unwrap();
         // The same row is finished, not duplicated, and usage is counted once.
-        let rows = vault.query("SELECT detail FROM flows", &[]).unwrap();
+        let rows = vault.query("SELECT detail,hits FROM flows", &[]).unwrap();
         assert_eq!(
             rows,
-            vec![vec!["HTTP/1.1 · TLSv1.3 · TLS_AES_128_GCM_SHA256"]]
+            vec![vec!["HTTP/1.1 · TLSv1.3 · TLS_AES_128_GCM_SHA256", "3"]]
         );
         assert_eq!(
             vault.query("SELECT app,up,down FROM usage", &[]).unwrap(),
@@ -1574,6 +1661,48 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn panic_reasons_name_the_message_and_place() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = sender.send(panic_reason(info));
+        }));
+        let _ = std::panic::catch_unwind(|| panic!("synthetic failure {}", 7));
+        std::panic::set_hook(previous);
+        let reason = receiver.recv().unwrap();
+        assert!(
+            reason.starts_with("synthetic failure 7 at ") && reason.contains("vault.rs:"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn failures_recorded_outside_the_engine_keep_their_reason() {
+        let handle = unsafe { vault_open(c":memory:".as_ptr(), [7_u8; 32].as_ptr()) };
+        assert!(!handle.is_null());
+        let mut vault = unsafe { Box::from_raw(handle) };
+        let reason = "could not connect to the server (Operation timed out)";
+        vault
+            .command(
+                "recordInspectionFailed",
+                &json!({
+                    "app": "org.example.App",
+                    "host": "example.org",
+                    "ip": "192.0.2.1",
+                    "proto": "TCP",
+                    "listed": "0",
+                    "reason": reason
+                }),
+            )
+            .unwrap();
+        let recent = vault.command("snapshot", &json!({})).unwrap()["recent"].to_string();
+        assert!(
+            recent.contains("inspectionFailed") && recent.contains(reason),
+            "{recent}"
         );
     }
 

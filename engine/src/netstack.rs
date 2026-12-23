@@ -6,9 +6,9 @@ use smoltcp::{
     iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp,
-    time::Instant,
+    time::{Duration, Instant},
     wire::{
-        HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, IpProtocol, Ipv4Address, Ipv4Packet,
+        HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet,
         Ipv6Address, Ipv6Packet, TcpPacket,
     },
 };
@@ -112,41 +112,51 @@ impl Stack {
         }
     }
 
-    /// Queues one inbound IP packet. A SYN to a new destination gets a listener first.
+    /// Queues one inbound IP packet.
     pub fn push(&mut self, packet: Vec<u8>) {
         if !self.ipv6 && packet.first().is_some_and(|byte| byte >> 4 == 6) {
             return;
         }
-        if let Some((address, port)) = syn_target(&packet) {
-            let listening = self.pending.iter().any(|handle| {
-                let socket = self.sockets.get::<tcp::Socket>(*handle);
-                socket.state() == tcp::State::Listen
-                    && socket.listen_endpoint()
-                        == IpListenEndpoint {
-                            addr: Some(address),
-                            port,
-                        }
-            });
-            if !listening {
-                let mut socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0; BUFFER]),
-                    tcp::SocketBuffer::new(vec![0; BUFFER]),
-                );
-                let endpoint = IpListenEndpoint {
-                    addr: Some(address),
-                    port,
-                };
-                if socket.listen(endpoint).is_ok() {
-                    self.pending.push(self.sockets.add(socket));
-                }
-            }
-        }
         self.wire.inbound.push_back(packet);
+    }
+
+    fn listen(&mut self, source: IpEndpoint, destination: IpEndpoint) {
+        // A retransmitted SYN belongs to the existing socket.
+        if self.sockets.iter().any(|(id, _)| {
+            let socket = self.sockets.get::<tcp::Socket>(id);
+            socket.remote_endpoint() == Some(source) && socket.local_endpoint() == Some(destination)
+        }) {
+            return;
+        }
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; BUFFER]),
+            tcp::SocketBuffer::new(vec![0; BUFFER]),
+        );
+        socket.set_timeout(Some(Duration::from_secs(30)));
+        if socket.listen(destination).is_ok() {
+            self.pending.push(self.sockets.add(socket));
+        }
     }
 
     pub fn poll(&mut self, now_ms: i64) {
         let now = Instant::from_millis(now_ms);
+        // Each smoltcp listener accepts one SYN, even within a single utun batch.
+        while let Some(packet) = self.wire.inbound.front() {
+            if let Some((source, destination)) = syn_endpoints(packet) {
+                self.listen(source, destination);
+            }
+            self.iface
+                .poll_ingress_single(now, &mut self.wire, &mut self.sockets);
+        }
         while self.iface.poll(now, &mut self.wire, &mut self.sockets) != PollResult::None {}
+        self.pending.retain(|&id| {
+            let state = self.sockets.get::<tcp::Socket>(id).state();
+            if matches!(state, tcp::State::Listen | tcp::State::Closed) {
+                self.sockets.remove(id);
+                return false;
+            }
+            true
+        });
     }
 
     /// Next packet to write back to the captured side.
@@ -157,10 +167,14 @@ impl Stack {
     /// Next connection whose handshake completed.
     pub fn accept(&mut self) -> Option<Flow> {
         let index = self.pending.iter().position(|handle| {
-            self.sockets.get::<tcp::Socket>(*handle).state() == tcp::State::Established
+            matches!(
+                self.sockets.get::<tcp::Socket>(*handle).state(),
+                tcp::State::Established | tcp::State::CloseWait
+            )
         })?;
         let id = self.pending.remove(index);
-        let socket = self.sockets.get::<tcp::Socket>(id);
+        let socket = self.sockets.get_mut::<tcp::Socket>(id);
+        socket.set_timeout(None);
         let (local, remote) = (socket.local_endpoint()?, socket.remote_endpoint()?);
         let to_std = |address: IpAddress, port: u16| match address {
             IpAddress::Ipv4(v4) => SocketAddr::new(IpAddr::V4(v4), port),
@@ -423,24 +437,37 @@ pub mod ffi {
     }
 }
 
-fn syn_target(packet: &[u8]) -> Option<(IpAddress, u16)> {
-    let (destination, payload) = match packet.first()? >> 4 {
+fn syn_endpoints(packet: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
+    let (source, destination, payload) = match packet.first()? >> 4 {
         4 => {
             let ip = Ipv4Packet::new_checked(packet).ok()?;
             if ip.next_header() != IpProtocol::Tcp {
                 return None;
             }
-            (IpAddress::Ipv4(ip.dst_addr()), ip.payload())
+            (
+                IpAddress::Ipv4(ip.src_addr()),
+                IpAddress::Ipv4(ip.dst_addr()),
+                ip.payload(),
+            )
         }
         6 => {
             let ip = Ipv6Packet::new_checked(packet).ok()?;
             let payload = datagram::ipv6_payload(ip.next_header(), ip.payload(), IpProtocol::Tcp)?;
-            (IpAddress::Ipv6(ip.dst_addr()), payload)
+            (
+                IpAddress::Ipv6(ip.src_addr()),
+                IpAddress::Ipv6(ip.dst_addr()),
+                payload,
+            )
         }
         _ => return None,
     };
     let tcp = TcpPacket::new_checked(payload).ok()?;
-    (tcp.syn() && !tcp.ack()).then(|| (destination, tcp.dst_port()))
+    (tcp.syn() && !tcp.ack()).then(|| {
+        (
+            IpEndpoint::new(source, tcp.src_port()),
+            IpEndpoint::new(destination, tcp.dst_port()),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -601,6 +628,90 @@ mod tests {
         let other = pump(&mut second, &mut server, &mut clock);
         assert!(other.is_some());
         assert_ne!(other.unwrap().id, flow.id);
+    }
+
+    fn initial_syn(client: &mut Client) -> Vec<u8> {
+        client.iface.poll(
+            Instant::from_millis(1),
+            &mut client.wire,
+            &mut client.sockets,
+        );
+        client.wire.outbound.pop_front().unwrap()
+    }
+
+    #[test]
+    fn accepts_parallel_connections_in_one_batch() {
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
+        let mut clients: Vec<_> = (40000..40006)
+            .map(|port| Client::new((Ipv4Address::new(192, 0, 2, 1), 443), port))
+            .collect();
+        for client in &mut clients {
+            server.push(initial_syn(client));
+        }
+        server.poll(1);
+        while let Some(packet) = server.take_outbound() {
+            let tcp = TcpPacket::new_checked(&packet[20..]).unwrap();
+            assert!(!tcp.rst());
+            clients[usize::from(tcp.dst_port() - 40000)]
+                .wire
+                .inbound
+                .push_back(packet);
+        }
+        for client in &mut clients {
+            client.iface.poll(
+                Instant::from_millis(2),
+                &mut client.wire,
+                &mut client.sockets,
+            );
+            while let Some(packet) = client.wire.outbound.pop_front() {
+                server.push(packet);
+            }
+        }
+        server.poll(3);
+        let mut ports: Vec<_> = std::iter::from_fn(|| server.accept())
+            .map(|flow| flow.source.port())
+            .collect();
+        ports.sort_unstable();
+        assert_eq!(ports, (40000..40006).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn expires_incomplete_handshakes_without_closing_idle_flows() {
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
+        let destination = (Ipv4Address::new(192, 0, 2, 1), 443);
+        let mut client = Client::new(destination, 40000);
+        let flow = pump(&mut client, &mut server, &mut 0).unwrap();
+        let syn = initial_syn(&mut Client::new(destination, 40001));
+        server.push(syn.clone());
+        server.push(syn);
+        server.poll(501);
+        assert_eq!(server.pending.len(), 1);
+        server.poll(31_000);
+        assert!(server.pending.is_empty());
+        assert_eq!(server.sockets.iter().count(), 1);
+        assert_eq!(server.status(flow.id), 3);
+    }
+
+    #[test]
+    fn discards_unused_listeners_and_flushes_resets_before_release() {
+        let mut server = Stack::new([10, 77, 0, 2], GATEWAY6, 0);
+        let destination = (Ipv4Address::new(192, 0, 2, 1), 443);
+        let mut invalid = initial_syn(&mut Client::new(destination, 40000));
+        invalid[10] ^= 1; // Corrupt the IPv4 checksum.
+        server.push(invalid);
+        server.poll(1);
+        assert_eq!(server.sockets.iter().count(), 0);
+
+        let mut client = Client::new(destination, 40001);
+        let mut clock = 1;
+        let flow = pump(&mut client, &mut server, &mut clock).unwrap();
+        server.abort(flow.id);
+        server.poll(clock + 1);
+        assert!(server.finished(flow.id));
+        server.release(flow.id);
+        let packet = server.take_outbound().unwrap();
+        assert!(TcpPacket::new_checked(&packet[20..]).unwrap().rst());
+        assert_eq!(server.sockets.iter().count(), 0);
     }
 
     #[test]

@@ -175,6 +175,81 @@ enum NodeTrust {
         }
     }
 
+    /// Where a marked block lives: the login shell's profile, or its own file for fish.
+    static func blockFile(_ shell: Shell, fishName: String) -> URL {
+        guard shell == .fish else { return shell.file }
+        return shell.file.deletingLastPathComponent().appendingPathComponent(fishName)
+    }
+
+    static func blockTarget(fishName: String) -> String {
+        guard Shell.login == .fish else { return target }
+        return "~/.config/fish/conf.d/" + fishName
+    }
+
+    /// Whether any shell's profile holds the marked block. Compares bytes, so a profile that is
+    /// not valid UTF-8 is checked too; one that cannot be read counts as holding it.
+    static func hasBlock(begin: String, fishName: String) -> Bool {
+        [Shell.zsh, .bash, .fish].contains { shell in
+            let file = blockFile(shell, fishName: fishName)
+            guard FileManager.default.fileExists(atPath: file.path) else { return false }
+            guard let current = try? Data(contentsOf: file) else { return true }
+            return current.range(of: Data(begin.utf8)) != nil
+        }
+    }
+
+    /// Writes one marked block to the login shell's profile, or removes it from every shell's.
+    /// A setting of the same variables outside the block is left alone and reported as a conflict.
+    static func configureBlock(
+        _ enabled: Bool,
+        begin: String,
+        end: String,
+        fishName: String,
+        variables: [String],
+        command: (Shell) -> String
+    ) -> Result {
+        let login = Shell.login
+        guard !enabled || login != nil else { return .unsupported }
+        let files = FileManager.default
+        do {
+            for shell: Shell in [.zsh, .bash, .fish] {
+                let file = blockFile(shell, fishName: fishName)
+                let exists = files.fileExists(atPath: file.path)
+                let current = exists ? try String(contentsOf: file, encoding: .utf8) : ""
+                let markers = current.split(whereSeparator: \.isNewline).filter {
+                    $0 == begin || $0 == end
+                }
+                guard markers.isEmpty || Array(markers) == [Substring(begin), Substring(end)] else {
+                    return .failed
+                }
+                let (outside, found) = strip(current, begin: begin, end: end)
+                guard enabled, shell == login else {
+                    if found {
+                        try save(outside, to: file)
+                    }
+                    continue
+                }
+                if outside.split(whereSeparator: \.isNewline).contains(where: { row in
+                    let line = row.trimmingCharacters(in: .whitespaces)
+                    return !line.hasPrefix("#") && variables.contains { line.contains($0) }
+                }) {
+                    if found {
+                        try save(outside, to: file)
+                    }
+                    return .conflict
+                }
+                let base = outside.isEmpty || outside.hasSuffix("\n") ? outside : outside + "\n"
+                let updated = base + "\(begin)\n\(command(shell))\n\(end)\n"
+                if updated != current {
+                    try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try save(updated, to: file)
+                }
+            }
+            return enabled ? .ready : .off
+        } catch {
+            return .failed
+        }
+    }
+
     /// Removes every block we may have written and the PEM copy.
     static func disable() -> Result {
         do {

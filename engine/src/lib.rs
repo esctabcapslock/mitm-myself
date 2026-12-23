@@ -295,6 +295,7 @@ pub mod certificate;
 mod http2;
 pub mod http3;
 pub mod https;
+mod https_record;
 
 pub mod netstack;
 pub mod preview;

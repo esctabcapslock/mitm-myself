@@ -115,7 +115,7 @@ fn exchange(
                 use std::io::{Read, Write};
                 let mut stream = TlsStream {
                     tls,
-                    _socket: socket.try_clone().unwrap(),
+                    socket: socket.try_clone().unwrap(),
                 };
                 stream.write_all(request).unwrap();
                 let _ = stream.read_to_end(&mut reply);
@@ -184,6 +184,11 @@ impl Fixture {
             self.root.key_der().unwrap().0.clone(),
         );
         let pem = pem.to_owned();
+        // The helper routes ECH by the outer name, GREASE by the name the app sent.
+        let routed = match offer {
+            Offer::Grease => host.to_owned(),
+            _ => PUBLIC_NAME.to_owned(),
+        };
         let server = thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             let keys = EchKeys::from_pem(&pem).unwrap();
@@ -193,7 +198,7 @@ impl Fixture {
                 }
                 issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
             };
-            TlsStream::accept_named(socket, Some(&keys), &mut issue)
+            TlsStream::accept_named(socket, Some(&keys), &routed, &mut issue)
                 .map(|named| (named.name, named.ech))
         });
         let outcome = connect(address, host, &self.bundle, offer);
@@ -281,7 +286,8 @@ fn plain_clients_are_named_by_their_server_name() {
         let (socket, _) = listener.accept().unwrap();
         let mut issue =
             |name: &str| issue_server(name, &certificate, &key).map_err(|_| String::new());
-        TlsStream::accept_named(socket, None, &mut issue).map(|named| (named.name, named.ech))
+        TlsStream::accept_named(socket, None, "plain.example", &mut issue)
+            .map(|named| (named.name, named.ech))
     });
     let socket = TcpStream::connect(address).unwrap();
     let client = TlsStream::connect(socket, "plain.example", Some(&fixture.bundle));
@@ -337,6 +343,7 @@ fn relay_inspects_ech_traffic_under_the_inner_name() {
             crate::https::Server {
                 ech: Some(&keys),
                 issue: &mut issue,
+                origin_ech: &|_, _| None,
             },
             Some(&bundle),
             |request, _| {
@@ -386,10 +393,7 @@ fn h2_request(address: SocketAddr, bundle: &CStr, list: &str) -> (u16, Vec<u8>) 
         assert_eq!(OSSL_ECHSTORE_read_echconfiglist(store.0, input.0), 1);
         assert_eq!(SSL_set1_echstore(tls.0, store.0), 1);
         assert_eq!(SSL_connect(tls.0), 1);
-        TlsStream {
-            tls,
-            _socket: socket,
-        }
+        TlsStream { tls, socket }
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -458,6 +462,7 @@ fn ech_apps_keep_http2() {
             crate::https::Server {
                 ech: Some(&keys),
                 issue: &mut issue,
+                origin_ech: &|_, _| None,
             },
             Some(&bundle),
             |request, _| {
@@ -505,12 +510,18 @@ fn a_malformed_client_hello_is_explained_by_its_extensions() {
     record.extend_from_slice(&(message.len() as u16).to_be_bytes());
     record.extend_from_slice(&message);
 
+    let fixture = Fixture::new("malformed");
+    let (certificate, key) = (
+        fixture.root.certificate_der().unwrap(),
+        fixture.root.key_der().unwrap().0.clone(),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
-        let mut issue = |_: &str| Err::<Identity, _>("not reached".to_owned());
-        TlsStream::accept_named(socket, None, &mut issue).map(|named| named.name)
+        let mut issue =
+            |name: &str| issue_server(name, &certificate, &key).map_err(|_| String::new());
+        TlsStream::accept_named(socket, None, "a.example", &mut issue).map(|named| named.name)
     });
     let mut client = TcpStream::connect(address).unwrap();
     client.write_all(&record).unwrap();
@@ -591,10 +602,12 @@ fn resumption_case(grease: bool) -> Vec<io::Result<String>> {
                 issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
             };
             results.push(
-                TlsStream::accept_named(socket, Some(&keys), &mut issue).map(|mut named| {
-                    let _ = named.stream.write_all(b"x");
-                    named.name
-                }),
+                TlsStream::accept_named(socket, Some(&keys), "inner.example", &mut issue).map(
+                    |mut named| {
+                        let _ = named.stream.write_all(b"x");
+                        named.name
+                    },
+                ),
             );
         }
         results
@@ -620,4 +633,239 @@ fn grease_with_a_stale_ticket_still_connects() {
     for result in resumption_case(true) {
         assert_eq!(result.unwrap(), "inner.example");
     }
+}
+
+/// A TLS 1.3 ClientHello for `name` whose last extension is a pre_shared_key with a ticket the
+/// server cannot decrypt, as an app presents after the proxy issued that ticket on an earlier
+/// connection.
+fn hello_with_stale_ticket(name: &str) -> Vec<u8> {
+    fn extension(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_be_bytes().to_vec();
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+    let mut server_name = vec![0];
+    server_name.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    server_name.extend_from_slice(name.as_bytes());
+    let mut list = (server_name.len() as u16).to_be_bytes().to_vec();
+    list.extend_from_slice(&server_name);
+    let mut extensions = extension(0, &list);
+    extensions.extend(extension(10, &[0, 2, 0, 0x1d]));
+    extensions.extend(extension(13, &[0, 4, 4, 3, 8, 4]));
+    extensions.extend(extension(43, &[2, 3, 4]));
+    extensions.extend(extension(45, &[1, 1]));
+    let mut share = vec![0, 36, 0, 0x1d, 0, 32];
+    share.extend_from_slice(&[9; 32]);
+    extensions.extend(extension(51, &share));
+    // One opaque identity and a binder of SHA-256 size; neither can verify.
+    let mut psk = vec![0, 50, 0, 44];
+    psk.extend_from_slice(&[7; 44]);
+    psk.extend_from_slice(&[0, 0, 0, 1]);
+    psk.extend_from_slice(&[0, 33, 32]);
+    psk.extend_from_slice(&[5; 32]);
+    extensions.extend(extension(41, &psk));
+    let mut hello = vec![3, 3];
+    hello.extend_from_slice(&[1; 32]);
+    hello.extend_from_slice(&[32]);
+    hello.extend_from_slice(&[2; 32]);
+    hello.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
+    hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    hello.extend_from_slice(&extensions);
+    let mut message = vec![1, 0];
+    message.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    message.extend_from_slice(&hello);
+    let mut record = vec![22, 3, 1];
+    record.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    record.extend_from_slice(&message);
+    record
+}
+
+#[test]
+fn a_ticket_the_proxy_cannot_decrypt_gets_a_full_handshake() {
+    use std::io::{Read, Write};
+    let fixture = Fixture::new("stale-ticket");
+    let (certificate, key) = (
+        fixture.root.certificate_der().unwrap(),
+        fixture.root.key_der().unwrap().0.clone(),
+    );
+    let pem = proxy_key();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let keys = EchKeys::from_pem(&pem).unwrap();
+        let mut issue = |name: &str| {
+            issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
+        };
+        TlsStream::accept_named(socket, Some(&keys), "app.example", &mut issue).map(|_| ())
+    });
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .write_all(&hello_with_stale_ticket("app.example"))
+        .unwrap();
+    // A full handshake answers with a ServerHello record; a refusal sends an alert.
+    let mut header = [0_u8; 5];
+    client.read_exact(&mut header).unwrap();
+    drop(client);
+    let outcome = server.join().unwrap();
+    assert_eq!(
+        header[0], 22,
+        "expected a handshake record, got {header:?}: {outcome:?}"
+    );
+}
+
+/// Each handshake a test server answered: the name it saw and the app-side ECH outcome.
+type Handshakes = thread::JoinHandle<Vec<io::Result<(String, Ech)>>>;
+
+/// A server reached by the proxy: it holds `pem` as its ECH key, or has none, and answers
+/// `connections` handshakes. Returns the name and ECH outcome of each.
+fn origin(fixture: &Fixture, pem: Option<String>, connections: usize) -> (SocketAddr, Handshakes) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (certificate, key) = (
+        fixture.root.certificate_der().unwrap(),
+        fixture.root.key_der().unwrap().0.clone(),
+    );
+    let server = thread::spawn(move || {
+        let keys = pem.map(|pem| EchKeys::from_pem(&pem).unwrap());
+        (0..connections)
+            .map(|_| {
+                let (socket, _) = listener.accept().unwrap();
+                let mut issue = |name: &str| {
+                    issue_server(name, &certificate, &key).map_err(|_| "no certificate".to_owned())
+                };
+                TlsStream::accept_named(socket, keys.as_ref(), PUBLIC_NAME, &mut issue)
+                    .map(|named| (named.name, named.ech))
+            })
+            .collect()
+    });
+    (address, server)
+}
+
+fn reach(
+    fixture: &Fixture,
+    address: SocketAddr,
+    list: Option<&str>,
+) -> io::Result<super::OriginEch> {
+    let socket = TcpStream::connect(address).unwrap();
+    TlsStream::connect_origin(
+        socket,
+        "inner.example",
+        Some(&fixture.bundle),
+        false,
+        list.map(str::as_bytes),
+    )
+    .map(|(_, ech)| ech)
+}
+
+#[test]
+fn the_server_leg_keeps_the_name_encrypted() {
+    use super::OriginEch;
+    let fixture = Fixture::new("origin-ech");
+    let key = proxy_key();
+    let list = EchKeys::config_list(&key).unwrap();
+    let (address, server) = origin(&fixture, Some(key), 1);
+    assert_eq!(
+        reach(&fixture, address, Some(&list)).unwrap(),
+        OriginEch::Accepted
+    );
+    let seen = server.join().unwrap().pop().unwrap().unwrap();
+    assert_eq!(seen.0, "inner.example");
+    assert!(matches!(seen.1, Ech::Accepted { .. }), "{seen:?}");
+
+    // A key the server has since replaced: its retry key is used on a new connection.
+    let stale = EchKeys::config_list(&proxy_key()).unwrap();
+    let (address, server) = origin(&fixture, Some(proxy_key()), 2);
+    assert_eq!(
+        reach(&fixture, address, Some(&stale)).unwrap(),
+        OriginEch::AcceptedOnRetry
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(seen[1].as_ref().unwrap().0, "inner.example");
+
+    // Without a published config, the name is sent as before.
+    let (address, server) = origin(&fixture, None, 1);
+    assert_eq!(
+        reach(&fixture, address, None).unwrap(),
+        OriginEch::Unavailable
+    );
+    assert_eq!(
+        server.join().unwrap()[0].as_ref().unwrap().0,
+        "inner.example"
+    );
+}
+
+#[test]
+fn only_a_server_that_proves_its_public_name_can_turn_ech_off() {
+    use super::OriginEch;
+    let fixture = Fixture::new("origin-declined");
+    let list = EchKeys::config_list(&proxy_key()).unwrap();
+    // The server no longer supports ECH: it answers as its public name, then is reached plainly.
+    let (address, server) = origin(&fixture, None, 2);
+    assert_eq!(
+        reach(&fixture, address, Some(&list)).unwrap(),
+        OriginEch::Declined
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(seen[1].as_ref().unwrap().0, "inner.example");
+
+    // A connection cut before the server proves anything must not lead to a plain retry.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let cutter = thread::spawn(move || {
+        drop(listener.accept().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(std::time::Duration::from_millis(300));
+        // Any second connection would be the fallback.
+        listener.accept().is_ok()
+    });
+    assert!(reach(&fixture, address, Some(&list)).is_err());
+    assert!(
+        !cutter.join().unwrap(),
+        "fell back to sending the name in the clear"
+    );
+}
+
+#[test]
+fn an_ech_config_that_cannot_be_used_counts_as_none() {
+    use super::OriginEch;
+    let fixture = Fixture::new("origin-unusable");
+    let malformed: &[u8] = b"\x00\x04abcd";
+    // A well-formed list whose only config has an unknown version.
+    let unknown: &[u8] = b"\x00\x08\xfe\x01\x00\x04abcd";
+    for list in [malformed, unknown] {
+        // The first connection is dropped before anything is sent.
+        let (address, server) = origin(&fixture, None, 2);
+        let socket = TcpStream::connect(address).unwrap();
+        let bundle = Some(fixture.bundle.as_c_str());
+        let (_, ech) =
+            TlsStream::connect_origin(socket, "inner.example", bundle, false, Some(list)).unwrap();
+        assert_eq!(ech, OriginEch::Unavailable);
+        let seen = server.join().unwrap();
+        assert_eq!(seen[1].as_ref().unwrap().0, "inner.example");
+    }
+}
+
+#[test]
+fn origin_timeouts_apply_to_the_socket_an_ech_retry_opened() {
+    use std::time::Duration;
+    let fixture = Fixture::new("origin-timeouts");
+    let list = EchKeys::config_list(&proxy_key()).unwrap();
+    let (address, server) = origin(&fixture, Some(proxy_key()), 2);
+    let socket = TcpStream::connect(address).unwrap();
+    let bundle = Some(fixture.bundle.as_c_str());
+    let (stream, _) = TlsStream::connect_origin(
+        socket,
+        "inner.example",
+        bundle,
+        false,
+        Some(list.as_bytes()),
+    )
+    .unwrap();
+    let (read, write) = (Duration::from_secs(600), Duration::from_secs(120));
+    stream.set_timeouts(read, write).unwrap();
+    assert_eq!(stream.socket.read_timeout().unwrap(), Some(read));
+    assert_eq!(stream.socket.write_timeout().unwrap(), Some(write));
+    server.join().unwrap();
 }

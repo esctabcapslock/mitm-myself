@@ -1,8 +1,8 @@
 # Architecture
 
 - Rust core: domain matching, bounded regex inspection, IP and protocol stats, and one SQLCipher database behind a C interface.
-- Rust owns the macOS vault, validation, and retention. The service uses Argon2id and AES-GCM to protect a random database key with a user-set password. Swift bridges XPC and user authentication. Stores up to 4,096 connection records for seven days. Request text is not kept for long: an inspected HTTP/1.1 or HTTP/2 request (up to 64 KiB shown, as received, including any credentials) is stored encrypted in the vault, only the newest 150 are kept, each for at most 10 minutes, and its row appears when the request arrives, before the response ends. Bodies up to 32 MiB, including chunked ones, are inspected whole. A larger body is streamed without being inspected, and a request that is only partly inspected is refused if any rule is set. Rust generates the local root with OpenSSL and stores its key in the vault.
-- The Rust HTTPS relay uses two TLS sessions. It accepts the app with OpenSSL, which also handles ECH, and issues the certificate for the name the handshake carries. Apps that negotiate h2 get HTTP/2 with hyper over that session, and each stream is inspected before it is sent to the origin over HTTP/2 or, if the origin only speaks it, HTTP/1.1. Other apps get one HTTP/1.1 request per connection. Origin sessions for HTTP/2 use rustls. A stream whose authority is not the inspected host gets 421, and a refused stream is reset while the rest of the connection goes on. Rust records the destination IP, match count summed over the connection, negotiated TLS session, and the short-lived text of the first request.
+- Rust owns the macOS vault, validation, and retention. The service uses Argon2id and AES-GCM to protect a random database key with a user-set password. Swift bridges XPC and user authentication. Stores up to 4,096 connection records for seven days. Request text is not kept for long: an inspected HTTP/1.1 or HTTP/2 request (up to 64 KiB shown, as received, including any credentials) is stored encrypted in the vault, only the newest 150 are kept, each for at most 10 minutes, and its row appears when the request arrives, before the response ends. Bodies up to 32 MiB, including chunked ones, are inspected whole. A larger body is streamed without being inspected. An HTTP/2 body of unknown length that pauses, as in two-way gRPC calls, is streamed from there on with only its start inspected. In both cases the request is only partly inspected, so it is refused if any rule is set. Rust generates the local root with OpenSSL and stores its key in the vault.
+- The Rust HTTPS relay uses two TLS sessions. It accepts the app with OpenSSL, which also handles ECH, and issues the certificate for the name the handshake carries. Apps that negotiate h2 get HTTP/2 with hyper over that session, and each stream is inspected before it is sent to the origin over HTTP/2 or, if the origin only speaks it, HTTP/1.1. Other apps get one HTTP/1.1 request per connection. A WebSocket handshake is inspected like any request; after the server's reply, frames are relayed both ways uninspected until the app or server ends the connection. Origin sessions also use OpenSSL, with ECH when the origin publishes a key. A stream whose authority is not the inspected host gets 421, and a refused stream is reset while the rest of the connection goes on. Rust records the destination IP, match count summed over the connection, negotiated TLS session, and the short-lived text of the first request.
 - Replacement rules (`pattern => replacement`) live in the vault. The relay applies them to the UTF-8 request body after inspection counts matches on the original, then rewrites `Content-Length`. Headers, non-text bodies, and bodies that would grow past 64 KiB are not rewritten.
 - A root helper (`macos/Helper`) redirects TCP port 443 traffic with pf. It needs no entitlement, provisioning profile, or change to SIP or AMFI. It loads rules into one anchor under `com.apple/`, which the default ruleset already evaluates, and redirects only the chosen user's traffic to loopback listeners. Its own traffic runs as root and is not redirected. A watchdog process removes the anchor and releases the pf token even if the helper is killed.
 - The helper finds the app and the original destination with libproc. The app's socket carries the destination it connected to, and its signing identifier names the app. If no socket matches, the helper resets the connection.
@@ -114,13 +114,26 @@ In the first terminal, stop the helper with Ctrl-C, write an empty blocklist wit
 
 ### Origin privacy settings
 
-Pass-through connections keep the app's TLS handshake and original destination. Inspected connections create a separate TLS session to the original destination IP and verify the origin certificate against the TLS server name. The helper leaves the vault's upstream TLS out of inspection. The vault has no per-app DoH, DoT, or origin ECH settings.
+Pass-through connections keep the app's TLS handshake and original destination. Inspected connections create a separate TLS session to the original destination IP and verify the origin certificate against the TLS server name. The helper leaves the vault's upstream TLS out of inspection. The vault has no per-app DoH or DoT settings.
 
 Scope future resolver settings to vault-created origin connections. Offer System, DoH, and DoT, with a configurable resolver endpoint for encrypted modes. Resolve origin addresses and HTTPS records through the same resolver. On encrypted DNS failure, report the error without falling back to an unencrypted resolver.
 
 Allow a minimum TLS version to be set for vault-created origin sessions, including a TLS 1.3 requirement. Enforce it during the handshake and keep normal certificate verification. Pass-through traffic uses the original client handshake.
 
-Offer Disabled, When available, and Required for origin ECH. Required fails when the origin has no usable ECH configuration or the handshake does not confirm ECH. Show the effective resolver and ECH result for inspected connections.
+Origin ECH is used when available. The vault looks up the origin's HTTPS record through the macOS resolver and caches the answer for its TTL, between 30 seconds and 10 minutes. An origin that answers with a newer key is retried once with it. An origin that proves its public name and declines ECH is reached without it, as RFC 9849 allows. A connection that fails before the origin proves its name does not fall back. When the lookup fails or the origin publishes no key that OpenSSL supports, the name is sent in the clear, as it would be by the app. HTTP/3 origin sessions do not use ECH yet.
+
+```mermaid
+flowchart TD
+    A[Inner name known] --> B{HTTPS record has usable ech?}
+    B -- no --> P[Connect with the name in the clear]
+    B -- yes --> C[Connect with ECH]
+    C -- accepted --> E[ECH to server]
+    C -- retry key --> R[Reconnect with the new key]
+    C -- declined by a verified server --> P
+    C -- other failure --> F[Fail]
+```
+
+Possible later settings: Disabled, When available, and Required for origin ECH, where Required fails when the origin has no usable ECH configuration. Show the effective resolver for inspected connections.
 
 ### Inbound ECH
 
@@ -136,7 +149,7 @@ flowchart TD
     E -- no, ech_required --> G[Record the retry; the app reconnects with the proxy key]
 ```
 
-Names revealed only by decryption are checked against the blocklist in the vault. ECH connections keep HTTP/2. The vault's connection to the origin does not use ECH yet. The connection details show each outcome.
+Names revealed only by decryption are checked against the blocklist in the vault. ECH connections keep HTTP/2. The connection details show each outcome, on the app side and the server side.
 
 ### Dashboard and Vault smoke test
 

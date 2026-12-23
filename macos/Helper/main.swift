@@ -17,7 +17,8 @@ if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--watchdog", l
     PacketFilter.watch(parent: parent, token: CommandLine.arguments[3])
 }
 
-helperLog.notice("Monitoring helper started")
+let fileLimit = raiseFileLimit()
+helperLog.notice("Monitoring helper started, file limit \(fileLimit, privacy: .public)")
 
 var options: [String: String] = [:]
 var flags: Set<String> = []

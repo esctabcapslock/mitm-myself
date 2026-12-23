@@ -70,6 +70,7 @@
 "Recent Connections" = "최근 연결";
 "Refresh History" = "기록 새로고침";
 "Regular expressions" = "정규식";
+"Restart apps and command-line tools that are already running so they use the new certificate." = "이미 실행 중인 앱과 명령줄 도구는 다시 시작해야 새 인증서를 사용합니다.";
 "Remove Certificate" = "인증서 제거";
 "Replace Certificate" = "인증서 교체";
 "Replacement Rules" = "텍스트 치환 규칙";
@@ -226,3 +227,5 @@
 "Could not set trust. Set it to Always Trust in Keychain Access." = "신뢰를 설정하지 못했습니다. 키체인 접근에서 '항상 신뢰'로 바꿔 주세요.";
 "Could not block this domain." = "도메인을 차단하지 못했습니다.";
 "Saved. The monitoring helper has not received the update." = "저장했습니다. 모니터링 도우미에 변경 사항을 보내지 못했습니다.";
+"Choose a virtual environment, a project folder with .venv, or uv’s tools folder." = "가상 환경, .venv가 있는 프로젝트 폴더, 또는 uv의 도구 폴더를 고르세요.";
+"No certifi package was found at that location." = "그 위치에서 certifi 패키지를 찾지 못했습니다.";

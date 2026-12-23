@@ -11,8 +11,30 @@ pub const MAX_BODY: usize = 32 * 1024 * 1024;
 /// Largest request, headers included, that rules are applied to.
 pub const MAX_INSPECTED: usize = MAX_HEAD + MAX_BODY;
 
-pub(crate) fn invalid_request() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "Unsupported HTTP/1.1 request")
+/// A request that breaks HTTP/1.1 framing. The reason names the rule, never header values or
+/// the path, which can carry credentials.
+fn malformed(reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Malformed HTTP/1.1 request ({reason})"),
+    )
+}
+
+/// Reason for a connection the app closed before its request began, as browsers do with
+/// connections they opened in advance and did not need.
+pub(crate) const NO_REQUEST: &str = "the app closed the connection without sending a request";
+
+fn chunk_error() -> io::Error {
+    malformed("invalid chunked framing")
+}
+
+/// A well-formed request that uses a feature the relay does not handle, named so it can be told apart.
+fn unsupported(feature: &str) -> io::Error {
+    let feature: String = feature.chars().take(60).collect();
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Unsupported HTTP/1.1 request ({feature})"),
+    )
 }
 
 fn token(byte: u8) -> bool {
@@ -27,10 +49,18 @@ fn read_line(
     line.clear();
     let bytes = reader.take(*remaining as u64).read_until(b'\n', line)?;
     *remaining -= bytes;
-    if !line.ends_with(b"\r\n") {
-        return Err(invalid_request());
+    if line.ends_with(b"\r\n") {
+        Ok(())
+    } else if *remaining == 0 {
+        Err(malformed(&format!("headers over {} KiB", MAX_HEAD / 1024)))
+    } else if line.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the connection closed mid-request",
+        ))
+    } else {
+        Err(malformed("a line not ending in CRLF"))
     }
-    Ok(())
 }
 
 /// Bytes all connections may hold in request buffers together. A body that does not fit is
@@ -91,6 +121,8 @@ pub(crate) struct Request {
     pub(crate) head: Vec<u8>,
     pub(crate) has_length: bool,
     pub(crate) header_len: usize,
+    /// A WebSocket handshake: after the reply the connection carries WebSocket frames.
+    pub(crate) websocket: bool,
 }
 
 impl Request {
@@ -111,7 +143,11 @@ impl Request {
         } else if self.has_length {
             wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
         }
-        wire.extend_from_slice(b"Connection: close\r\n\r\n");
+        wire.extend_from_slice(if self.websocket {
+            &b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..]
+        } else {
+            b"Connection: close\r\n\r\n"
+        });
         // A streamed body follows separately, in its own framing.
         if self.rest == Rest::None {
             wire.extend_from_slice(body);
@@ -128,23 +164,42 @@ pub(crate) fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::R
     let mut encoding = None;
     let mut content_length = None;
     let mut has_host = false;
+    let mut websocket = false;
+    let mut connection_upgrade = false;
     let mut line = Vec::new();
 
-    read_line(reader, &mut line, &mut remaining)?;
-    let start = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| invalid_request())?;
+    read_line(reader, &mut line, &mut remaining).map_err(|error| {
+        if line.is_empty() && error.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(io::ErrorKind::UnexpectedEof, NO_REQUEST)
+        } else {
+            error
+        }
+    })?;
+    let start = std::str::from_utf8(&line[..line.len() - 2])
+        .map_err(|_| malformed("request line is not text"))?;
     let mut parts = start.split(' ');
-    let method = parts.next().ok_or_else(invalid_request)?;
-    let path = parts.next().ok_or_else(invalid_request)?;
-    if method.is_empty()
-        || !method.bytes().all(token)
-        || matches!(method, "CONNECT" | "TRACE")
-        || !path.starts_with('/')
-        || !path.bytes().all(|byte| byte.is_ascii_graphic())
-        || parts.next() != Some("HTTP/1.1")
-        || parts.next().is_some()
-    {
-        return Err(invalid_request());
+    let (method, path, version) = (parts.next(), parts.next(), parts.next());
+    let (Some(method), Some(path), Some(version), None) = (method, path, version, parts.next())
+    else {
+        return Err(malformed("request line is not method, target, and version"));
+    };
+    if method.is_empty() || !method.bytes().all(token) {
+        return Err(malformed("invalid method"));
     }
+    if matches!(method, "CONNECT" | "TRACE") {
+        return Err(unsupported(&format!("{method} method")));
+    }
+    if !path.starts_with('/') {
+        // Such as `*` for OPTIONS, or a full URL meant for a proxy.
+        return Err(unsupported("request target that is not a path"));
+    }
+    if !path.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(malformed("invalid characters in the path"));
+    }
+    if version != "HTTP/1.1" {
+        return Err(unsupported(&format!("version {version}")));
+    }
+    let is_get = method == "GET";
     wire.extend_from_slice(&line);
     headers.extend_from_slice(&line);
 
@@ -158,43 +213,61 @@ pub(crate) fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::R
         let split = line
             .iter()
             .position(|&byte| byte == b':')
-            .ok_or_else(invalid_request)?;
+            .ok_or_else(|| malformed("a header line without a colon"))?;
         let (key, value) = (&line[..split], &line[split + 1..value_end]);
-        if key.is_empty()
-            || !key.iter().copied().all(token)
-            || value
-                .iter()
-                .any(|&byte| byte < 32 && byte != b'\t' || byte == 127)
-        {
-            return Err(invalid_request());
+        if key.is_empty() || !key.iter().copied().all(token) {
+            return Err(malformed("an invalid header name"));
         }
-        let key = std::str::from_utf8(key).map_err(|_| invalid_request())?;
+        // Tokens are ASCII.
+        let key = std::str::from_utf8(key).map_err(|_| malformed("an invalid header name"))?;
+        if value
+            .iter()
+            .any(|&byte| byte < 32 && byte != b'\t' || byte == 127)
+        {
+            return Err(malformed(&format!(
+                "control characters in the {key} header"
+            )));
+        }
         let text_value = std::str::from_utf8(value).map(str::trim).unwrap_or("");
         match key.to_ascii_lowercase().as_str() {
             "host" => {
                 let authority = format!("{host}:{port}");
-                if has_host
-                    || !(text_value.eq_ignore_ascii_case(&authority)
-                        || port == 443 && text_value.eq_ignore_ascii_case(host))
+                if has_host {
+                    return Err(malformed("more than one Host header"));
+                }
+                if !(text_value.eq_ignore_ascii_case(&authority)
+                    || port == 443 && text_value.eq_ignore_ascii_case(host))
                 {
-                    return Err(invalid_request());
+                    // A name, not a secret; shown so a mismatch can be understood.
+                    let shown: String = text_value.chars().take(80).collect();
+                    return Err(unsupported(&format!(
+                        "Host {shown} on a connection to {host}"
+                    )));
                 }
                 has_host = true;
             }
             "content-length" => {
-                if content_length.is_some()
-                    || text_value.is_empty()
-                    || !text_value.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    return Err(invalid_request());
+                if content_length.is_some() {
+                    return Err(malformed("more than one Content-Length"));
                 }
-                content_length = Some(text_value.parse::<usize>().map_err(|_| invalid_request())?);
+                if text_value.is_empty() || !text_value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(malformed("invalid Content-Length"));
+                }
+                content_length = Some(
+                    text_value
+                        .parse::<usize>()
+                        .map_err(|_| malformed("invalid Content-Length"))?,
+                );
                 continue;
             }
             "transfer-encoding" => {
                 // Only plain chunked framing is understood; it is forwarded as received.
-                if chunked || !text_value.eq_ignore_ascii_case("chunked") {
-                    return Err(invalid_request());
+                if chunked {
+                    return Err(malformed("more than one Transfer-Encoding"));
+                }
+                if !text_value.eq_ignore_ascii_case("chunked") {
+                    let shown: String = text_value.chars().take(40).collect();
+                    return Err(unsupported(&format!("Transfer-Encoding: {shown}")));
                 }
                 chunked = true;
                 // Forwarded again only if the body has to be streamed.
@@ -202,21 +275,28 @@ pub(crate) fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::R
             }
             "content-encoding" => {
                 if encoding.is_some() {
-                    return Err(invalid_request());
+                    return Err(malformed("more than one Content-Encoding"));
                 }
                 // Forwarded again only if the body is left as it was.
                 encoding = Some(text_value.to_owned());
                 continue;
             }
-            "upgrade" | "expect" | "trailer" => return Err(invalid_request()),
+            "upgrade" => {
+                if websocket || !text_value.eq_ignore_ascii_case("websocket") {
+                    return Err(unsupported(&format!("Upgrade: {text_value}")));
+                }
+                websocket = true;
+                continue;
+            }
+            "expect" => return Err(unsupported(&format!("Expect: {text_value}"))),
+            "trailer" => return Err(unsupported("Trailer header")),
             "connection" | "proxy-connection" => {
-                if !text_value.split(',').all(|value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "close" | "keep-alive"
-                    )
-                }) {
-                    return Err(invalid_request());
+                for value in text_value.split(',') {
+                    match value.trim().to_ascii_lowercase().as_str() {
+                        "close" | "keep-alive" => {}
+                        "upgrade" => connection_upgrade = true,
+                        other => return Err(unsupported(&format!("Connection: {other}"))),
+                    }
                 }
                 continue;
             }
@@ -226,8 +306,17 @@ pub(crate) fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::R
         wire.extend_from_slice(&line);
     }
 
-    if !has_host || (chunked && content_length.is_some()) {
-        return Err(invalid_request());
+    if !has_host {
+        return Err(malformed("no Host header"));
+    }
+    if chunked && content_length.is_some() {
+        return Err(malformed("both Content-Length and chunked framing"));
+    }
+    // A WebSocket handshake is a bodiless GET that asks for the upgrade in Connection too.
+    if websocket && (!is_get || !connection_upgrade || chunked || content_length.unwrap_or(0) > 0) {
+        return Err(unsupported(
+            "WebSocket handshake that is not a bodiless GET",
+        ));
     }
     let body_len = content_length.unwrap_or(0);
     let header_len = headers.len();
@@ -248,7 +337,7 @@ pub(crate) fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::R
                     if reader.by_ref().take(4096).read_until(b'\n', &mut line)? == 0
                         || !line.ends_with(b"\r\n")
                     {
-                        return Err(invalid_request());
+                        return Err(chunk_error());
                     }
                     if line == b"\r\n" {
                         break;
@@ -268,7 +357,7 @@ pub(crate) fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::R
             let mut end = [0u8; 2];
             reader.read_exact(&mut end)?;
             if &end != b"\r\n" {
-                return Err(invalid_request());
+                return Err(chunk_error());
             }
             total += size as usize;
         }
@@ -286,6 +375,7 @@ pub(crate) fn request(reader: &mut impl BufRead, host: &str, port: u16) -> io::R
         head: wire,
         has_length,
         header_len,
+        websocket,
     })
 }
 
@@ -326,7 +416,7 @@ pub(crate) fn decode_body(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
 fn chunk_size(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<u64> {
     line.clear();
     if reader.by_ref().take(4096).read_until(b'\n', line)? == 0 || !line.ends_with(b"\r\n") {
-        return Err(invalid_request());
+        return Err(chunk_error());
     }
     std::str::from_utf8(&line[..line.len() - 2])
         .ok()
@@ -337,7 +427,7 @@ fn chunk_size(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<u64> 
         .and_then(|text| u64::from_str_radix(text, 16).ok())
         // Keeps `size + 2` and the casts below from overflowing.
         .filter(|size| *size <= i64::MAX as u64)
-        .ok_or_else(invalid_request)
+        .ok_or_else(chunk_error)
 }
 
 /// Forwards chunked framing as received, starting at a chunk of known size if given.
@@ -364,7 +454,7 @@ pub(crate) fn forward_chunks(
                 if reader.by_ref().take(4096).read_until(b'\n', &mut line)? == 0
                     || !line.ends_with(b"\r\n")
                 {
-                    return Err(invalid_request());
+                    return Err(chunk_error());
                 }
                 writer.write_all(&line)?;
                 written += line.len() as u64;
@@ -374,7 +464,7 @@ pub(crate) fn forward_chunks(
             }
         }
         // The chunk data and its closing CRLF.
-        let wanted = size.checked_add(2).ok_or_else(invalid_request)?;
+        let wanted = size.checked_add(2).ok_or_else(chunk_error)?;
         let copied = io::copy(&mut reader.by_ref().take(wanted), writer)?;
         if copied != wanted {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -505,6 +595,60 @@ mod tests {
         assert!(parsed
             .wire(parsed.body(), true)
             .ends_with(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"));
+    }
+
+    #[test]
+    fn websocket_handshakes_are_forwarded_and_rejections_are_named() {
+        let handshake = "GET /ws HTTP/1.1\r\nHost: example.org\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: c2FtcGxlIG5vbmNlIDAwMQ==\r\n\r\n";
+        let parsed = request(&mut handshake.as_bytes(), "example.org", 443).unwrap();
+        assert!(parsed.websocket);
+        assert_eq!(
+            parsed.wire(parsed.body(), true),
+            b"GET /ws HTTP/1.1\r\nHost: example.org\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: c2FtcGxlIG5vbmNlIDAwMQ==\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        let reason = |input: &str| {
+            request(&mut input.as_bytes(), "example.org", 443)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        };
+        for (input, named) in [
+            (
+                "GET / HTTP/1.1\r\nHost: example.org\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+                "(Upgrade: h2c)",
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: example.org\r\nUpgrade: websocket\r\n\r\n",
+                "(WebSocket handshake that is not a bodiless GET)",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: example.org\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n\r\nx",
+                "(WebSocket handshake that is not a bodiless GET)",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: example.org\r\nExpect: 100-continue\r\n\r\n",
+                "(Expect: 100-continue)",
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: example.org\r\nConnection: HTTP2-Settings\r\n\r\n",
+                "(Connection: http2-settings)",
+            ),
+            ("", NO_REQUEST),
+            ("GET / HTTP/1.1\r\nHost: example.org\r\n", "the connection closed mid-request"),
+            ("GET / HTTP/1.1\r\nHost: other.example\r\n\r\n", "(Host other.example on a connection to example.org)"),
+            ("GET / HTTP/1.1\r\n\r\n", "(no Host header)"),
+            ("GET / HTTP/1.0\r\nHost: example.org\r\n\r\n", "(version HTTP/1.0)"),
+            ("OPTIONS * HTTP/1.1\r\nHost: example.org\r\n\r\n", "(request target that is not a path)"),
+            ("GET /secret?token=abc HTTP/1.1\r\nHost: example.org\r\nX-Key: a\x01b\r\n\r\n", "(control characters in the X-Key header)"),
+            ("POST / HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: gzip\r\n\r\n", "(Transfer-Encoding: gzip)"),
+        ] {
+            assert!(reason(input).ends_with(named), "{input}: {}", reason(input));
+        }
+        // Reasons never repeat the path or header values, which can hold credentials.
+        assert!(!reason(
+            "GET /secret?token=abc HTTP/1.1\r\nHost: example.org\r\nX-Key: a\x01b\r\n\r\n"
+        )
+        .contains("token"));
     }
 
     #[test]

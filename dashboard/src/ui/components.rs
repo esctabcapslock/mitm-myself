@@ -256,6 +256,26 @@ pub fn segmented<T: PartialEq + Copy>(
     current: T,
     items: &[(T, &str)],
 ) -> Option<T> {
+    segments(ui, current, items, None)
+}
+
+/// A segmented control as wide as the space it is in, with equal segments.
+pub fn segmented_fill<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    current: T,
+    items: &[(T, &str)],
+) -> Option<T> {
+    // The frame's margin and stroke, then 2 points between segments.
+    let inner = ui.available_width() - 6.0 - 2.0 * (items.len().saturating_sub(1)) as f32;
+    segments(ui, current, items, Some(inner / items.len().max(1) as f32))
+}
+
+fn segments<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    current: T,
+    items: &[(T, &str)],
+    width: Option<f32>,
+) -> Option<T> {
     let colors = palette(ui);
     let mut chosen = None;
     egui::Frame::new()
@@ -266,6 +286,8 @@ pub fn segmented<T: PartialEq + Copy>(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                // Menus shrink button padding; segments keep room around their labels.
+                ui.spacing_mut().button_padding = Vec2::new(10.0, 3.0);
                 for (value, label) in items {
                     let selected = current == *value;
                     let button =
@@ -280,8 +302,12 @@ pub fn segmented<T: PartialEq + Copy>(
                             Color32::TRANSPARENT
                         })
                         .stroke(Stroke::NONE)
-                        .min_size(Vec2::new(0.0, 24.0));
-                    if ui.add(button).clicked() {
+                        .min_size(Vec2::new(width.unwrap_or(0.0), 24.0));
+                    let response = ui.add(button);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, *label)
+                    });
+                    if response.clicked() {
                         chosen = Some(*value);
                     }
                 }
@@ -393,17 +419,71 @@ pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, label: &str) ->
         .clicked()
 }
 
-/// Compact icon button for toolbars, labeled on hover and for assistive technology.
-pub fn small_icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, label: &str) -> bool {
-    let response = ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(icon).size(14.0)).min_size(Vec2::splat(26.0)),
+/// A full-width menu row: icon in a fixed column, then the label.
+pub fn menu_item(ui: &mut egui::Ui, enabled: bool, icon: &str, label: &str) -> egui::Response {
+    let colors = palette(ui);
+    let mut job = egui::text::LayoutJob::default();
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    job.append(
+        icon,
+        0.0,
+        egui::TextFormat::simple(egui::FontId::new(16.0, body.family.clone()), colors.muted),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    response
-        .on_hover_text(label)
-        .on_disabled_hover_text(label)
-        .clicked()
+    job.append(label, GAP, egui::TextFormat::simple(body, colors.text));
+    let button = egui::Button::new(job)
+        .frame_when_inactive(false)
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::new(ui.available_width(), 32.0));
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+        ui.add_enabled(enabled, button)
+    })
+    .inner
+}
+
+/// Frameless toolbar button that shows a background on hover. With `selected`, it is a toggle
+/// whose on state is shown by fill and reported to assistive technology.
+pub fn tool_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: &str,
+    label: &str,
+    selected: Option<bool>,
+) -> egui::Response {
+    let colors = palette(ui);
+    let on = selected == Some(true);
+    let glyph = RichText::new(icon)
+        .size(15.0)
+        .color(if on { colors.accent } else { colors.text });
+    let button = match selected {
+        Some(on) => egui::Button::selectable(on, glyph),
+        None => egui::Button::new(glyph),
+    }
+    .frame_when_inactive(on)
+    .fill(if on {
+        colors.accent_soft
+    } else {
+        Color32::TRANSPARENT
+    })
+    .stroke(Stroke::NONE)
+    .min_size(Vec2::splat(28.0));
+    let response = ui.add_enabled(enabled, button);
+    response.widget_info(|| match selected {
+        Some(on) => egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, label),
+    });
+    response.on_hover_text(label).on_disabled_hover_text(label)
+}
+
+/// Thin vertical rule between toolbar groups.
+pub fn tool_separator(ui: &mut egui::Ui) {
+    let colors = palette(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 18.0), egui::Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.y_range(),
+        Stroke::new(1.0, colors.border),
+    );
 }
 
 /// Two columns when there is room, stacked otherwise.

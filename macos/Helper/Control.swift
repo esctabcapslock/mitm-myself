@@ -58,7 +58,10 @@ final class ControlServer: @unchecked Sendable {
         Thread.detachNewThread { [self] in
             while true {
                 let client = accept(listener, nil, nil)
-                guard client >= 0 else { continue }
+                guard client >= 0 else {
+                    pauseAfterAcceptFailure()
+                    continue
+                }
                 guard authorized(client) else {
                     close(client)
                     continue

@@ -14,7 +14,7 @@ sqlcipher_lib="$(pkg-config --variable=libdir sqlcipher)"
 crypto_lib="$(pkg-config --variable=libdir openssl)"
 swiftc -D "${MITM_BUILD_CONDITION:-STANDARD_BUILD}" -swift-version 6 -target "$(uname -m)-apple-macos13.0" \
     -module-cache-path build/module-cache -import-objc-header native/Engine.h \
-    macos/Vault/{Protocol,Network,Passphrase,TouchID,main}.swift \
+    macos/Vault/{Protocol,Network,Passphrase,TouchID,main}.swift macos/Shared/FileLimit.swift \
     -L "$sqlcipher_lib" -lsqlcipher -L "$crypto_lib" -lssl -lcrypto target/release/libegress_engine.a \
     -o "$bundle/Contents/MacOS/Vault"
 ditto macos/Vault/Resources "$bundle/Contents/Resources"

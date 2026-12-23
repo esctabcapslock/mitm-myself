@@ -11,28 +11,26 @@ use http::{
 };
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rustls::pki_types::ServerName;
 use std::{
     cell::{Cell, RefCell},
-    ffi::{CStr, OsStr},
+    ffi::{CStr, CString},
     future::Future,
     io,
     net::{SocketAddr, TcpStream},
-    os::unix::ffi::OsStrExt,
     pin::{pin, Pin},
     rc::Rc,
-    sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio_rustls::{client::TlsStream, TlsConnector};
 
-const H2: &[u8] = b"h2";
-const HTTP_1_1: &[u8] = b"http/1.1";
 /// Request line and headers, as for HTTP/1.1.
 const MAX_HEAD: u32 = 65_536;
 const MAX_STREAMS: u32 = 100;
+/// How long a request body of unknown length may pause before it is streamed. The app may be
+/// waiting for the reply before it sends more, as gRPC calls do.
+const BODY_PAUSE: Duration = Duration::from_secs(5);
+const GRPC_PAUSE: Duration = Duration::from_millis(250);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Model replies can take minutes to start.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -97,13 +95,22 @@ pub(crate) fn relay(
     host: &str,
     port: u16,
     ca_bundle: Option<&CStr>,
+    ech: Option<&[u8]>,
     mut inspect: impl FnMut(&[u8], bool) -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<Transfer> {
     let bundle = ca_bundle.ok_or_else(|| io::Error::other("No origin trust roots"))?;
-    let roots = crate::http3::load_roots(OsStr::from_bytes(bundle.to_bytes()).as_ref())
-        .map_err(io::Error::other)?;
-    let name = ServerName::try_from(host.to_owned())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid origin name"))?;
+    let peer = origin.peer_addr()?;
+    let (session, origin_ech) =
+        crate::tls::TlsStream::connect_origin(origin, host, Some(bundle), true, ech)
+            .map_err(stage("server TLS"))?;
+    let tls = session.description().unwrap_or_default();
+    let origin_h2 = session.h2();
+    let dial = Dial {
+        peer,
+        name: host.to_owned(),
+        bundle: bundle.to_owned(),
+        ech: ech.map(<[u8]>::to_vec),
+    };
     let authority = if port == 443 {
         host.to_owned()
     } else {
@@ -114,13 +121,10 @@ pub(crate) fn relay(
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
-        let peer = origin.peer_addr()?;
-        origin.set_nonblocking(true)?;
-        let origin = tokio::net::TcpStream::from_std(origin)?;
         let downstream = downstream.into_async()?;
-        let (upstream, tls) = tokio::time::timeout(
+        let upstream = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            Upstream::connect(origin, peer, name, roots),
+            Upstream::start(session, origin_h2, dial),
         )
         .await?
         .map_err(stage("server TLS"))?;
@@ -177,6 +181,7 @@ pub(crate) fn relay(
             refused,
             host: host.to_owned(),
             ech: crate::tls::Ech::NotOffered,
+            origin_ech,
         })
     })
 }
@@ -248,7 +253,11 @@ async fn handle(shared: Rc<Shared>, request: Request<Incoming>) -> io::Result<Re
         return Ok(status(StatusCode::BAD_REQUEST));
     }
     // The stream must be for the host the certificate was issued for.
-    let matches = |value: &str| value.eq_ignore_ascii_case(&shared.authority);
+    let matches = |value: &str| {
+        // The default port may be spelled out.
+        let value = value.strip_suffix(":443").unwrap_or(value);
+        value.eq_ignore_ascii_case(&shared.authority)
+    };
     let host_header = request
         .headers()
         .get(header::HOST)
@@ -268,7 +277,17 @@ async fn handle(shared: Rc<Shared>, request: Request<Incoming>) -> io::Result<Re
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
     let mut budget = Budget::default();
-    let (buffered, rest) = buffer(body, declared, &mut budget).await?;
+    let grpc = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"));
+    // A body of declared length is sure to end, so it is waited for.
+    let pause = match declared {
+        Some(_) => None,
+        None if grpc => Some(GRPC_PAUSE),
+        None => Some(BODY_PAUSE),
+    };
+    let (buffered, rest) = buffer(body, declared, pause, &mut budget).await?;
     let encoding = joined(&parts.headers, &header::CONTENT_ENCODING);
     let decoded = match (&encoding, rest.is_none()) {
         (Some(Some(encoding)), true) => decode_body(encoding, &buffered),
@@ -358,10 +377,12 @@ pub(crate) fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<Option<St
 }
 
 /// Buffers the body for inspection, up to the limit and the shared memory budget.
-/// A larger body is returned as its buffered start and the unread rest.
+/// A larger body, or one that stops for `pause`, is returned as its buffered start and the
+/// unread rest.
 async fn buffer(
     mut body: Incoming,
     declared: Option<u64>,
+    pause: Option<Duration>,
     budget: &mut Budget,
 ) -> io::Result<(Vec<u8>, Option<Incoming>)> {
     use http_body_util::BodyExt;
@@ -369,7 +390,17 @@ async fn buffer(
         return Ok((Vec::new(), Some(body)));
     }
     let mut buffered = Vec::new();
-    while let Some(frame) = body.frame().await {
+    loop {
+        let next = match pause {
+            Some(pause) => match tokio::time::timeout(pause, body.frame()).await {
+                Ok(next) => next,
+                Err(_) => return Ok((buffered, Some(body))),
+            },
+            None => body.frame().await,
+        };
+        let Some(frame) = next else {
+            return Ok((buffered, None));
+        };
         let frame = frame.map_err(io::Error::other)?;
         // Request trailers are dropped, as for HTTP/1.1.
         let Ok(data) = frame.into_data() else {
@@ -381,7 +412,6 @@ async fn buffer(
         }
         buffered.extend_from_slice(&data);
     }
-    Ok((buffered, None))
 }
 
 /// The request as HTTP/1.1-style text, so rules and previews read it like any other.
@@ -429,55 +459,66 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
+type H2Sender = hyper::client::conn::http2::SendRequest<Outgoing>;
+
 /// The origin connection: one multiplexed HTTP/2 session, or HTTP/1.1 connections.
 enum Upstream {
-    H2(hyper::client::conn::http2::SendRequest<Outgoing>),
+    H2 {
+        /// Locked while redialing, so waiting streams share the new session.
+        sender: tokio::sync::Mutex<H2Sender>,
+        dial: Dial,
+    },
     H1 {
         idle: RefCell<Vec<hyper::client::conn::http1::SendRequest<Outgoing>>>,
-        peer: SocketAddr,
-        name: ServerName<'static>,
-        connector: TlsConnector,
+        dial: Dial,
     },
 }
 
+/// What a further connection to the origin needs, ECH included.
+#[derive(Clone)]
+struct Dial {
+    peer: SocketAddr,
+    name: String,
+    bundle: CString,
+    ech: Option<Vec<u8>>,
+}
+
+impl Dial {
+    /// Opens another connection. The handshake blocks, so it runs off the relay thread.
+    async fn connect(&self, h2: bool) -> io::Result<crate::tls::TlsStream> {
+        let dial = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let socket = TcpStream::connect_timeout(&dial.peer, HANDSHAKE_TIMEOUT)?;
+            socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+            socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+            crate::tls::TlsStream::connect_origin(
+                socket,
+                &dial.name,
+                Some(&dial.bundle),
+                h2,
+                dial.ech.as_deref(),
+            )
+            .map(|(session, _)| session)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
 impl Upstream {
-    async fn connect(
-        origin: tokio::net::TcpStream,
-        peer: SocketAddr,
-        name: ServerName<'static>,
-        roots: rustls::RootCertStore,
-    ) -> io::Result<(Self, String)> {
-        let config = |alpn: &[&[u8]]| {
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots.clone())
-                .with_no_client_auth();
-            config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-            Arc::new(config)
-        };
-        let tls = TlsConnector::from(config(&[H2, HTTP_1_1]))
-            .connect(name.clone(), origin)
-            .await?;
-        let description = describe(&tls);
-        if tls.get_ref().1.alpn_protocol() == Some(H2) {
-            let (sender, connection) = hyper::client::conn::http2::Builder::new(Local)
-                .timer(TokioTimer::new())
-                .max_header_list_size(MAX_HEAD)
-                .handshake(TokioIo::new(tls))
-                .await
-                .map_err(io::Error::other)?;
-            tokio::task::spawn_local(connection);
-            return Ok((Self::H2(sender), description));
+    async fn start(session: crate::tls::TlsStream, h2: bool, dial: Dial) -> io::Result<Self> {
+        let session = session.into_async()?;
+        if h2 {
+            return Ok(Self::H2 {
+                sender: tokio::sync::Mutex::new(h2_session(session).await?),
+                dial,
+            });
         }
-        let first = h1_session(tls).await?;
-        Ok((
-            Self::H1 {
-                idle: RefCell::new(vec![first]),
-                peer,
-                name,
-                connector: TlsConnector::from(config(&[HTTP_1_1])),
-            },
-            description,
-        ))
+        let first = h1_session(session).await?;
+        Ok(Self::H1 {
+            idle: RefCell::new(vec![first]),
+            dial,
+        })
     }
 
     async fn send(
@@ -490,7 +531,7 @@ impl Upstream {
     ) -> io::Result<Response<Incoming>> {
         let target = uri.path_and_query().map_or("/", |path| path.as_str());
         match self {
-            Self::H2(sender) => {
+            Self::H2 { sender, dial } => {
                 // Only "te: trailers" is allowed over HTTP/2; gRPC needs it.
                 if headers
                     .get(header::TE)
@@ -505,26 +546,36 @@ impl Upstream {
                     .path_and_query(target)
                     .build()
                     .map_err(io::Error::other)?;
-                let request = build(method, uri, Version::HTTP_2, headers, body);
-                let mut sender = sender.clone();
-                sender.ready().await.map_err(io::Error::other)?;
-                sender.send_request(request).await.map_err(io::Error::other)
+                let mut request = build(method, uri, Version::HTTP_2, headers, body);
+                let mut retried = false;
+                loop {
+                    let mut session = live(sender, dial).await?;
+                    let error = match session.try_send_request(request).await {
+                        Ok(response) => return Ok(response),
+                        Err(error) => error,
+                    };
+                    // The session can close before the request leaves; only an unsent one is
+                    // handed back, so nothing is sent twice.
+                    let mut error = error;
+                    match error.take_message() {
+                        Some(unsent) if !retried => request = unsent,
+                        _ => return Err(io::Error::other(error.into_error())),
+                    }
+                    retried = true;
+                }
             }
-            Self::H1 {
-                idle,
-                peer,
-                name,
-                connector,
-            } => {
+            Self::H1 { idle, dial } => {
                 headers.remove(header::TE);
                 // HTTP/2 may split cookies across fields; HTTP/1.1 needs them as one.
-                if let Some(Some(cookies)) = joined(&headers, &header::COOKIE)
-                    .map(|cookies| cookies.map(|value| value.replace(", ", "; ")))
-                {
-                    headers.insert(
-                        header::COOKIE,
-                        HeaderValue::from_str(&cookies).map_err(io::Error::other)?,
-                    );
+                let cookies: Vec<_> = headers
+                    .get_all(header::COOKIE)
+                    .iter()
+                    .map(HeaderValue::as_bytes)
+                    .collect();
+                if cookies.len() > 1 {
+                    let cookies = HeaderValue::from_bytes(&cookies.join(&b"; "[..]))
+                        .map_err(io::Error::other)?;
+                    headers.insert(header::COOKIE, cookies);
                 }
                 headers.insert(
                     header::HOST,
@@ -542,12 +593,9 @@ impl Upstream {
                 let mut sender = match ready {
                     Some(sender) => sender,
                     None => {
-                        let socket = tokio::time::timeout(
-                            HANDSHAKE_TIMEOUT,
-                            tokio::net::TcpStream::connect(peer),
-                        )
-                        .await??;
-                        h1_session(connector.connect(name.clone(), socket).await?).await?
+                        let session =
+                            tokio::time::timeout(HANDSHAKE_TIMEOUT, dial.connect(false)).await??;
+                        h1_session(session.into_async()?).await?
                     }
                 };
                 let response = sender
@@ -562,8 +610,32 @@ impl Upstream {
     }
 }
 
+/// The origin's HTTP/2 session, replaced by a new one if the origin closed it.
+async fn live(sender: &tokio::sync::Mutex<H2Sender>, dial: &Dial) -> io::Result<H2Sender> {
+    let mut sender = sender.lock().await;
+    if sender.ready().await.is_err() {
+        let session = tokio::time::timeout(HANDSHAKE_TIMEOUT, dial.connect(true)).await??;
+        if !session.h2() {
+            return Err(io::Error::other("the server no longer offers HTTP/2"));
+        }
+        *sender = h2_session(session.into_async()?).await?;
+    }
+    Ok(sender.clone())
+}
+
+async fn h2_session(tls: crate::tls::AsyncTls) -> io::Result<H2Sender> {
+    let (sender, connection) = hyper::client::conn::http2::Builder::new(Local)
+        .timer(TokioTimer::new())
+        .max_header_list_size(MAX_HEAD)
+        .handshake(TokioIo::new(tls))
+        .await
+        .map_err(io::Error::other)?;
+    tokio::task::spawn_local(connection);
+    Ok(sender)
+}
+
 async fn h1_session(
-    tls: TlsStream<tokio::net::TcpStream>,
+    tls: crate::tls::AsyncTls,
 ) -> io::Result<hyper::client::conn::http1::SendRequest<Outgoing>> {
     let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
@@ -585,19 +657,6 @@ fn build(
     *request.version_mut() = version;
     *request.headers_mut() = headers;
     request
-}
-
-fn describe(tls: &TlsStream<tokio::net::TcpStream>) -> String {
-    let session = tls.get_ref().1;
-    let version = match session.protocol_version() {
-        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
-        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
-        _ => "TLS",
-    };
-    match session.negotiated_cipher_suite() {
-        Some(suite) => format!("{version} · {:?}", suite.suite()),
-        None => version.to_owned(),
-    }
 }
 
 /// The request body sent to the origin: the buffered start, then any streamed rest.
@@ -723,17 +782,19 @@ mod tests {
         Engine,
     };
     use http_body_util::{BodyExt, Full};
+    use rustls::pki_types::ServerName;
     use std::{
-        ffi::CString,
         io::{Read, Write},
         net::TcpListener,
         sync::{
             atomic::{AtomicUsize, Ordering},
-            mpsc as channel,
+            mpsc as channel, Arc,
         },
         thread,
     };
-    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    const H2: &[u8] = b"h2";
 
     /// What the origin received and what the client got back.
     struct Outcome {
@@ -876,6 +937,7 @@ mod tests {
                 crate::https::Server {
                     ech: None,
                     issue: &mut issue,
+                    origin_ech: &|_, _| None,
                 },
                 Some(&bundle),
                 |request, _| {
@@ -999,5 +1061,157 @@ mod tests {
             forwarded.ends_with("\r\n\r\nname=ann&token=REDACTED!"),
             "{forwarded}"
         );
+    }
+
+    #[test]
+    fn split_cookies_are_joined_without_changing_their_values() {
+        let mut request = post("example.org:443", "a=1");
+        for cookie in ["prefs={\"a\":1, \"b\":2}", "id=7"] {
+            request
+                .headers_mut()
+                .append(header::COOKIE, HeaderValue::from_static(cookie));
+        }
+        // The spelled-out default port names the same host.
+        let outcome = exchange(false, "", vec![request]);
+        assert_eq!(outcome.replies, vec![(200, Bytes::from_static(b"ok"))]);
+        let forwarded = String::from_utf8(outcome.forwarded).unwrap();
+        assert!(
+            forwarded.contains("cookie: prefs={\"a\":1, \"b\":2}; id=7\r\n"),
+            "{forwarded}"
+        );
+    }
+
+    /// Accepts `connections` HTTP/2 sessions and closes each after one request.
+    fn one_request_origin(listener: TcpListener, leaf: Identity, connections: usize) {
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&runtime, async move {
+                let config = Arc::new(crate::http3::tls_server_config(&leaf, &[H2]).unwrap());
+                for _ in 0..connections {
+                    let (socket, _) = listener.accept().unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    let socket = tokio::net::TcpStream::from_std(socket).unwrap();
+                    let tls = TlsAcceptor::from(config.clone())
+                        .accept(socket)
+                        .await
+                        .unwrap();
+                    let served = Rc::new(tokio::sync::Notify::new());
+                    let notify = served.clone();
+                    let service = hyper::service::service_fn(move |_: Request<Incoming>| {
+                        notify.notify_one();
+                        async { Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::new()))) }
+                    });
+                    let mut connection = pin!(hyper::server::conn::http2::Builder::new(Local)
+                        .serve_connection(TokioIo::new(tls), service));
+                    tokio::select! {
+                        _ = &mut connection => continue,
+                        () = served.notified() => {}
+                    }
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_session_the_origin_closed_is_replaced() {
+        let certificates = certificates();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        one_request_origin(listener, certificates.leaf, 3);
+        let bundle = certificates.bundle;
+        let (session, _) = OpenSslStream::connect_origin(
+            TcpStream::connect(peer).unwrap(),
+            "example.org",
+            Some(&bundle),
+            true,
+            None,
+        )
+        .unwrap();
+        let dial = Dial {
+            peer,
+            name: "example.org".to_owned(),
+            bundle,
+            ech: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let upstream = Upstream::start(session, true, dial).await.unwrap();
+            let totals = Rc::new(Totals::default());
+            // The second request follows at once, so it can meet the session while it closes.
+            for pause in [0, 0, 200] {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                let body = Outgoing::new(Bytes::new(), None, None, Budget::default(), &totals);
+                let uri = Uri::from_static("https://example.org/a");
+                let response = upstream
+                    .send(Method::GET, &uri, "example.org", HeaderMap::new(), body)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        });
+        let _ = std::fs::remove_file(certificates.file);
+    }
+
+    /// Sends one message, then keeps the stream open without sending more.
+    struct Unfinished(Option<Bytes>);
+
+    impl Body for Unfinished {
+        type Data = Bytes;
+        type Error = hyper::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+            match self.0.take() {
+                Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_that_pauses_is_streamed_instead_of_awaited() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let (client, server) = tokio::io::duplex(65_536);
+            let service = hyper::service::service_fn(|request: Request<Incoming>| async {
+                let mut budget = Budget::default();
+                let pause = Some(Duration::from_millis(50));
+                let (start, rest) = buffer(request.into_body(), None, pause, &mut budget).await?;
+                assert!(rest.is_some(), "the unread rest is kept");
+                Ok::<_, io::Error>(Response::new(Full::new(Bytes::from(start))))
+            });
+            tokio::task::spawn_local(
+                hyper::server::conn::http2::Builder::new(Local)
+                    .serve_connection(TokioIo::new(server), service),
+            );
+            let (mut sender, connection) = hyper::client::conn::http2::Builder::new(Local)
+                .handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+            tokio::task::spawn_local(connection);
+            let request = Request::post("https://example.org/a")
+                .body(Unfinished(Some(Bytes::from_static(b"first"))))
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+                .await
+                .expect("the reply must not wait for the end of the body")
+                .unwrap();
+            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, Bytes::from_static(b"first"));
+        });
     }
 }

@@ -1,5 +1,6 @@
 //! Authenticated HTTP/3 connections to the original destination.
 pub mod initial;
+mod socket;
 
 use crate::certificate::Identity;
 use bytes::{Buf, Bytes};
@@ -67,7 +68,7 @@ async fn exchange(
     } else {
         SocketAddr::from(([0; 8], 0))
     };
-    let endpoint = quinn::Endpoint::client(bind)?;
+    let endpoint = socket::endpoint(std::net::UdpSocket::bind(bind)?, None)?;
     let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     let connection = endpoint.connect_with(config, destination, host)?.await?;
     let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection)).await?;
@@ -154,13 +155,7 @@ pub fn relay_socket(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        socket.set_nonblocking(true)?;
-        let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server_config(identity)?),
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )?;
+        let endpoint = socket::endpoint(socket, Some(server_config(identity)?))?;
         let (cancellation, port) = bridge;
         let expected_peer = SocketAddr::from(([127, 0, 0, 1], port));
         until_cancelled(cancellation, async {

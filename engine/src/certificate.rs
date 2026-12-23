@@ -45,6 +45,14 @@ extern "C" {
     fn X509_set_pubkey(cert: Handle, key: Handle) -> c_int;
     fn OBJ_txt2nid(name: *const c_char) -> c_int;
     fn X509V3_EXT_conf_nid(conf: Handle, ctx: Handle, nid: c_int, value: *const c_char) -> Handle;
+    fn X509V3_set_ctx(
+        ctx: Handle,
+        issuer: Handle,
+        subject: Handle,
+        request: Handle,
+        crl: Handle,
+        flags: c_int,
+    );
     fn X509_add_ext(cert: Handle, extension: Handle, location: c_int) -> c_int;
     fn X509_EXTENSION_free(extension: Handle);
     fn X509_sign(cert: Handle, key: Handle, digest: Handle) -> c_int;
@@ -250,9 +258,13 @@ fn generate(
                 return Err(CertificateError);
             }
         }
+        // Key identifiers link each certificate to its issuer. Strict verifiers, such as
+        // Python 3.13 and later, reject a CA without one and a leaf without its issuer's.
         let root_extensions = [
             (c"basicConstraints", c"critical,CA:TRUE,pathlen:0"),
             (c"keyUsage", c"critical,keyCertSign,cRLSign"),
+            (c"subjectKeyIdentifier", c"hash"),
+            (c"authorityKeyIdentifier", c"keyid:always"),
         ];
         let server_extensions;
         let extensions: &[_] = if let Some(san) = san {
@@ -261,15 +273,34 @@ fn generate(
                 (c"keyUsage", c"critical,digitalSignature"),
                 (c"extendedKeyUsage", c"serverAuth"),
                 (c"subjectAltName", san),
+                (c"subjectKeyIdentifier", c"hash"),
+                // The issuer's name and serial when an older CA has no key identifier.
+                (c"authorityKeyIdentifier", c"keyid,issuer"),
             ];
             &server_extensions
         } else {
             &root_extensions
         };
+        // X509V3_CTX is opaque in size across releases; this is larger than any of them.
+        let mut context = [0u64; 32];
+        let issuer_cert = issuer.map_or(cert.0, |(root, _)| root.0);
+        X509V3_set_ctx(
+            context.as_mut_ptr().cast(),
+            issuer_cert,
+            cert.0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        );
         for (name, value) in extensions {
             let nid = OBJ_txt2nid(name.as_ptr());
             let extension = Owned(
-                X509V3_EXT_conf_nid(ptr::null_mut(), ptr::null_mut(), nid, value.as_ptr()),
+                X509V3_EXT_conf_nid(
+                    ptr::null_mut(),
+                    context.as_mut_ptr().cast(),
+                    nid,
+                    value.as_ptr(),
+                ),
                 X509_EXTENSION_free,
             );
             if extension.0.is_null() || X509_add_ext(cert.0, extension.0, -1) != 1 {
@@ -283,5 +314,64 @@ fn generate(
             certificate: hex(&encode(cert.0, i2d_X509)?.0),
             key: hex(&encode(key.0, i2d_PrivateKey)?.0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "crypto")]
+    extern "C" {
+        fn X509_STORE_new() -> Handle;
+        fn X509_STORE_free(store: Handle);
+        fn X509_STORE_add_cert(store: Handle, cert: Handle) -> c_int;
+        fn X509_STORE_CTX_new() -> Handle;
+        fn X509_STORE_CTX_free(ctx: Handle);
+        fn X509_STORE_CTX_init(ctx: Handle, store: Handle, cert: Handle, chain: Handle) -> c_int;
+        fn X509_STORE_CTX_set_flags(ctx: Handle, flags: std::ffi::c_ulong);
+        fn X509_verify_cert(ctx: Handle) -> c_int;
+        fn X509_STORE_CTX_get_error(ctx: Handle) -> c_int;
+    }
+
+    const X509_V_FLAG_X509_STRICT: std::ffi::c_ulong = 0x20;
+
+    fn parse(hex: &str) -> Owned {
+        let der = decode_hex(hex).unwrap();
+        let mut input = der.as_ptr();
+        let length = c_long::try_from(der.len()).unwrap();
+        let cert = unsafe { d2i_X509(ptr::null_mut(), &mut input, length) };
+        assert!(!cert.is_null());
+        Owned(cert, X509_free)
+    }
+
+    /// The OpenSSL error code for verifying `leaf` against `root` in strict mode, 0 if it passes.
+    fn strict_error(root: &Owned, leaf: &Owned) -> c_int {
+        unsafe {
+            let store = Owned(X509_STORE_new(), X509_STORE_free);
+            let context = Owned(X509_STORE_CTX_new(), X509_STORE_CTX_free);
+            assert_eq!(X509_STORE_add_cert(store.0, root.0), 1);
+            assert_eq!(
+                X509_STORE_CTX_init(context.0, store.0, leaf.0, ptr::null_mut()),
+                1
+            );
+            X509_STORE_CTX_set_flags(context.0, X509_V_FLAG_X509_STRICT);
+            if X509_verify_cert(context.0) == 1 {
+                0
+            } else {
+                X509_STORE_CTX_get_error(context.0)
+            }
+        }
+    }
+
+    #[test]
+    fn issued_chains_pass_strict_verification() {
+        let root = generate_root().unwrap();
+        let (certificate, key) = (root.certificate_der().unwrap(), root.key_der().unwrap());
+        let leaf = issue_server("example.org", &certificate, &key.0).unwrap();
+        assert_eq!(
+            strict_error(&parse(&root.certificate), &parse(&leaf.certificate)),
+            0
+        );
     }
 }

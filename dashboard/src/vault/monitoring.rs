@@ -88,7 +88,7 @@ impl Vault {
             self.confirm_helper_update = true;
         }
         let command = if active {
-            format!("{} {}", icons::STOP, self.text("Stop Monitoring"))
+            format!("{} {}", icons::STOP_CIRCLE, self.text("Stop Monitoring"))
         } else {
             format!("{} {}", icons::PLAY, self.text("Start Monitoring"))
         };
@@ -115,15 +115,16 @@ impl Vault {
             return;
         }
         let free = !self.busy;
+        ui.add_space(4.0);
         ui.separator();
-        let lock = self.labeled(icons::LOCK, "Lock Vault");
-        if ui.add_enabled(free, egui::Button::new(lock)).clicked() {
+        ui.add_space(2.0);
+        if components::menu_item(ui, free, icons::LOCK_SIMPLE, self.text("Lock Vault")).clicked() {
             self.send(Operation::Lock, &[]);
             ui.close();
         }
         if self.touch_id_enabled {
-            let label = self.labeled(icons::FINGERPRINT, "Disable Touch ID");
-            if ui.add_enabled(free, egui::Button::new(label)).clicked() {
+            let label = self.text("Disable Touch ID");
+            if components::menu_item(ui, free, icons::FINGERPRINT_SIMPLE, label).clicked() {
                 self.send(Operation::DisableTouchId, &[]);
                 ui.close();
             }

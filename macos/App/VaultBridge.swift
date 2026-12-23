@@ -1,10 +1,25 @@
 import AppKit
 import Foundation
+import OSLog
+
+private let vaultLog = Logger(subsystem: "org.mitmmyself", category: "vault")
+
+/// Points the vault connection's exit handler back at the bridge, which owns that connection.
+private final class ExitRelay: @unchecked Sendable {
+    /// Set once, right after the bridge is created and before the vault can exit.
+    weak var bridge: VaultBridge?
+}
 
 private final class VaultBridge: @unchecked Sendable {
     typealias Reply = @convention(c) (UnsafeRawPointer?, Int, UnsafeMutableRawPointer?) -> Void
 
     private let client: VaultClient
+    /// Set when the vault process exited; the next history request reports it with its reason.
+    @MainActor private var vaultRestarted: VaultExit.Reason?
+    /// Exits before this were already reported.
+    @MainActor private var lastExit = Date()
+    /// Counts unlocks, so an exit from before the latest one is not reported.
+    @MainActor private var unlocks = 0
     @MainActor private lazy var monitoring = MonitoringModel(client: client)
     @MainActor private var monitoringTask: Task<Void, Never>?
     @MainActor private lazy var lists = ListsModel(client: client, monitoring: monitoring)
@@ -14,7 +29,34 @@ private final class VaultBridge: @unchecked Sendable {
         guard let requirement = Bundle.main.object(forInfoDictionaryKey: "VaultServiceRequirement") as? String,
               !requirement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
-        client = VaultClient(serviceRequirement: requirement)
+        let exits = ExitRelay()
+        client = VaultClient(serviceRequirement: requirement) {
+            Task { @MainActor in exits.bridge?.vaultExited() }
+        }
+        exits.bridge = self
+    }
+
+    /// The vault process ended, so its unlocked state is gone. Inspection stops at once, so the
+    /// helper passes connections through instead of handing them to a locked vault.
+    @MainActor private func vaultExited() {
+        inspection.didLock()
+        NSApp.requestUserAttention(.criticalRequest)
+        let since = lastExit
+        lastExit = Date()
+        let unlocks = unlocks
+        Task { @MainActor in
+            let reason = await VaultExit.find(since: since.addingTimeInterval(-5))
+            vaultLog.error("Vault stopped unexpectedly: \(reason.reason, privacy: .public)")
+            guard unlocks == self.unlocks else { return }
+            self.vaultRestarted = reason
+        }
+    }
+
+    @MainActor private func didUnlock(_ result: VaultUnlockResult) {
+        unlocks += 1
+        vaultRestarted = nil
+        inspection.didUnlock(result)
+        startMonitoringLink()
     }
 
     func request(_ operation: UInt32, data: Data, reply: @escaping @Sendable (Data?) -> Void) {
@@ -35,7 +77,7 @@ private final class VaultBridge: @unchecked Sendable {
             }
             return
         }
-        if [27, 30, 31].contains(operation) {
+        if [27, 30, 31, 32, 33, 34, 35].contains(operation) {
             Task { @MainActor in
                 await self.requestInspection(operation, data: data, reply: reply)
             }
@@ -62,8 +104,7 @@ private final class VaultBridge: @unchecked Sendable {
         let unlocked: @Sendable (Data?) -> Void = { result in
             if let result, let value = try? JSONDecoder().decode(VaultUnlockResult.self, from: result) {
                 Task { @MainActor in
-                    self.inspection.didUnlock(value)
-                    self.startMonitoringLink()
+                    self.didUnlock(value)
                     reply(result)
                 }
             } else {
@@ -74,9 +115,16 @@ private final class VaultBridge: @unchecked Sendable {
         case 0: endpoint.accessState(reply: reply)
         case 3: endpoint.unlockWithTouchID(reply: unlocked)
         case 4:
-            endpoint.snapshot { data in
-                Task { @MainActor in
-                    reply(Self.history(data))
+            Task { @MainActor in
+                if let exit = self.vaultRestarted {
+                    self.vaultRestarted = nil
+                    let detail = (try? JSONEncoder().encode(exit)) ?? Data("{}".utf8)
+                    return reply(Data((Self.restartedMarker + "\n").utf8) + detail)
+                }
+                endpoint.snapshot { data in
+                    Task { @MainActor in
+                        reply(Self.history(data))
+                    }
                 }
             }
         case 5:
@@ -89,6 +137,17 @@ private final class VaultBridge: @unchecked Sendable {
                 }
             }
         case 6: endpoint.clearHistory { reply($0 ? Data([1]) : nil) }
+        case 36:
+            // Only a vault crash report is revealed.
+            let url = URL(fileURLWithPath: String(decoding: data, as: UTF8.self)).standardizedFileURL
+            let reports = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
+            guard url.deletingLastPathComponent() == reports.standardizedFileURL,
+                  url.lastPathComponent.hasPrefix("Vault"), url.pathExtension == "ips"
+            else { return reply(nil) }
+            Task { @MainActor in
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                reply(Data([1]))
+            }
         case 29:
             guard let id = UInt64(String(decoding: data, as: UTF8.self)) else { return reply(nil) }
             endpoint.flowBody(id, reply: reply)
@@ -146,8 +205,7 @@ private final class VaultBridge: @unchecked Sendable {
                     return reply(result)
                 }
                 Task { @MainActor in
-                    self.inspection.didUnlock(value)
-                    self.startMonitoringLink()
+                    self.didUnlock(value)
                     reply(result)
                 }
             }
@@ -164,6 +222,9 @@ private final class VaultBridge: @unchecked Sendable {
             }
         }
     }
+
+    /// History reply meaning the vault process restarted and is locked.
+    private static let restartedMarker = "vault-restarted"
 
     @MainActor
     private func startMonitoringLink() {
@@ -188,6 +249,10 @@ private final class VaultBridge: @unchecked Sendable {
         case 19: await inspection.saveExceptions()
         case 30: inspection.setNodeTrust(data.first == 1)
         case 31: inspection.setUvTrust(data.first == 1)
+        case 32: inspection.setPythonTrust(data.first == 1)
+        case 33: await inspection.chooseCertifi()
+        case 34: inspection.removeCertifi(String(decoding: data, as: UTF8.self))
+        case 35: inspection.addCertifi(path: String(decoding: data, as: UTF8.self))
         case 27: await inspection.excludeApp(String(decoding: data, as: UTF8.self))
         default: break
         }

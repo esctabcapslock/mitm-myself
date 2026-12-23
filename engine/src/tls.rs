@@ -76,8 +76,13 @@ extern "C" {
     fn SSL_CIPHER_get_name(cipher: Handle) -> *const c_char;
     fn SSL_read(tls: Handle, output: Handle, size: c_int) -> c_int;
     fn SSL_write(tls: Handle, input: *const c_void, size: c_int) -> c_int;
-    fn SSL_CTX_callback_ctrl(context: Handle, command: c_int, callback: NameCallback) -> c_long;
+    fn SSL_CTX_callback_ctrl(
+        context: Handle,
+        command: c_int,
+        callback: Option<NameCallback>,
+    ) -> c_long;
     fn SSL_CTX_set_msg_callback(context: Handle, callback: MessageCallback);
+    fn SSL_set_msg_callback(tls: Handle, callback: Option<MessageCallback>);
     fn SSL_get_servername(tls: Handle, kind: c_int) -> *const c_char;
     fn SSL_get0_alpn_selected(tls: Handle, data: *mut *const u8, length: *mut c_uint);
     fn SSL_set_options(tls: Handle, options: u64) -> u64;
@@ -94,12 +99,16 @@ extern "C" {
     fn OSSL_ECHSTORE_read_pem(store: Handle, input: Handle, for_retry: c_int) -> c_int;
     fn SSL_CTX_set1_echstore(context: Handle, store: Handle) -> c_int;
     fn SSL_ech_get1_status(tls: Handle, inner: *mut *mut c_char, outer: *mut *mut c_char) -> c_int;
+    fn SSL_set1_ech_config_list(tls: Handle, list: *const u8, length: usize) -> c_int;
+    fn SSL_ech_get1_retry_config(tls: Handle, list: *mut *mut u8, length: *mut usize) -> c_int;
+    fn SSL_get0_peer_certificate(tls: Handle) -> Handle;
 }
 
 #[link(name = "crypto")]
 extern "C" {
     fn X509_VERIFY_PARAM_set_hostflags(param: Handle, flags: u32);
     fn ERR_clear_error();
+    fn ERR_peek_error() -> c_ulong;
     fn ERR_peek_last_error() -> c_ulong;
     fn ERR_reason_error_string(error: c_ulong) -> *const c_char;
     fn d2i_AutoPrivateKey(target: *mut Handle, input: *mut *const u8, length: c_long) -> Handle;
@@ -131,6 +140,7 @@ const ECH_SUITE: HpkeSuite = HpkeSuite {
 };
 const ECH_VERSION: u16 = 0xfe0d;
 const ECH_STATUS_SUCCESS: c_int = 1;
+const ECH_STATUS_FAILED: c_int = 0;
 const ECH_STATUS_GREASE: c_int = 2;
 
 unsafe extern "C" fn free_store(store: Handle) {
@@ -236,6 +246,8 @@ pub type Issuer<'a> = dyn FnMut(&str) -> Result<Identity, String> + 'a;
 
 struct Naming<'a, 'b> {
     issue: &'a mut Issuer<'b>,
+    /// The name of the certificate already installed.
+    installed: String,
     refused: Option<String>,
     /// The app's ClientHello as received, kept to explain a failed handshake.
     hello: Option<Vec<u8>>,
@@ -298,6 +310,9 @@ extern "C" fn issue_for_name(tls: Handle, _alert: *mut c_int, argument: Handle) 
         return FATAL;
     }
     let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    if name.eq_ignore_ascii_case(&naming.installed) {
+        return OK;
+    }
     match (naming.issue)(&name) {
         Ok(identity) => match install_identity(tls, &identity) {
             Ok(()) => OK,
@@ -361,6 +376,19 @@ impl HandshakeFailure {
 /// Prefix of the error for an app whose ECH key the proxy cannot read.
 pub const ECH_RETRY_SENT: &str = "ECH retry sent";
 
+/// Reason for the `ech_required` alert, for which OpenSSL has no text of its own.
+pub const ECH_REQUIRED: &str = "the app ended the session to retry ECH (ech_required alert)";
+
+/// Alert reasons are offset by 1000; `ech_required` is alert 121.
+const ECH_REQUIRED_ALERT: c_ulong = 1121;
+
+/// The outcome for an app that used an ECH key the proxy cannot read and was sent the proxy's.
+pub fn ech_retry_sent(outer: &str) -> io::Error {
+    io::Error::other(format!(
+        "{ECH_RETRY_SENT}: the app used an ECH key the proxy cannot read (outer name {outer}); it was sent the proxy's key to reconnect"
+    ))
+}
+
 #[cfg(test)]
 extern "C" fn select_http_1_1(
     _tls: Handle,
@@ -414,8 +442,11 @@ fn select(
 
 /// OpenSSL's reason for the most recent failure on this thread.
 fn last_error() -> String {
-    let reason = unsafe { ERR_reason_error_string(ERR_peek_last_error()) };
-    if reason.is_null() {
+    let code = unsafe { ERR_peek_last_error() };
+    let reason = unsafe { ERR_reason_error_string(code) };
+    if reason.is_null() && code & 0x7F_FFFF == ECH_REQUIRED_ALERT {
+        ECH_REQUIRED.to_owned()
+    } else if reason.is_null() {
         "no reason given".to_owned()
     } else {
         unsafe { CStr::from_ptr(reason) }
@@ -511,7 +542,36 @@ fn configure_origin_name(tls: Handle, name: &CStr) -> io::Result<()> {
 
 pub struct TlsStream {
     tls: Owned,
-    _socket: TcpStream,
+    socket: TcpStream,
+}
+
+// SAFETY: an OpenSSL session may move between threads as long as one thread uses it at a time,
+// which `&mut self` on every operation ensures.
+unsafe impl Send for TlsStream {}
+
+/// A handshake that failed, with what it learned about the server's ECH.
+struct Failed {
+    error: io::Error,
+    /// A newer key the server sent back.
+    retry: Option<Vec<u8>>,
+    /// The server proved its public name and turned ECH off.
+    declined: bool,
+    /// OpenSSL supports none of the ECH configs, so nothing was sent.
+    unusable: bool,
+}
+
+/// How the connection to the server used ECH.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OriginEch {
+    /// The server publishes no ECH config, or it could not be looked up.
+    #[default]
+    Unavailable,
+    /// The name traveled encrypted under the server's published key.
+    Accepted,
+    /// The published key was outdated; the server's newer one was accepted.
+    AcceptedOnRetry,
+    /// The server proved its public name and declined ECH, so the name was sent in the clear.
+    Declined,
 }
 
 impl TlsStream {
@@ -539,10 +599,7 @@ impl TlsStream {
         if tls.0.is_null() || unsafe { SSL_set_fd(tls.0, socket.as_raw_fd()) } != 1 {
             return Err(io::Error::other("Could not configure TLS session"));
         }
-        Ok(Self {
-            tls,
-            _socket: socket,
-        })
+        Ok(Self { tls, socket })
     }
 
     /// Accepts a client handshake using an identity issued for the requested host.
@@ -565,15 +622,23 @@ impl TlsStream {
     /// Accepts a client handshake, issuing the certificate for the name it carries. With
     /// `keys`, an ECH ClientHello under the proxy's key is decrypted first, and one under any
     /// other key gets the proxy's config back as retry configs.
+    ///
+    /// A certificate for `routed`, the name the connection was routed by, is installed before
+    /// the handshake. OpenSSL reads a resumption ticket before the server name callback runs,
+    /// and fails a ticket it cannot decrypt unless a certificate is already in place.
     pub fn accept_named(
         socket: TcpStream,
         keys: Option<&EchKeys>,
+        routed: &str,
         issue: &mut Issuer<'_>,
     ) -> io::Result<Named> {
         const SET_NAME_CALLBACK: c_int = 53;
         const SET_NAME_ARGUMENT: c_int = 54;
+        let first = issue(routed)
+            .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
         let mut naming = Naming {
             issue,
+            installed: routed.to_owned(),
             refused: None,
             hello: None,
         };
@@ -586,16 +651,19 @@ impl TlsStream {
                     return Err(io::Error::other("Could not enable ECH"));
                 }
             }
-            SSL_CTX_callback_ctrl(context.0, SET_NAME_CALLBACK, issue_for_name);
+            SSL_CTX_callback_ctrl(context.0, SET_NAME_CALLBACK, Some(issue_for_name));
             SSL_CTX_ctrl(context.0, SET_NAME_ARGUMENT, 0, (&raw mut naming).cast());
             const SET_MESSAGE_ARGUMENT: c_int = 16;
             SSL_CTX_set_msg_callback(context.0, keep_client_hello);
             SSL_CTX_ctrl(context.0, SET_MESSAGE_ARGUMENT, 0, (&raw mut naming).cast());
             let stream = Self::session(&context, socket)?;
             let tls = stream.tls.0;
+            install_identity(tls, &first)?;
             let accepted = SSL_accept(tls) == 1;
-            // Alert reasons are offset by 1000; `ech_required` is alert 121.
-            const ECH_REQUIRED_ALERT: c_ulong = 1121;
+            // The session outlives `naming`, and later handshake messages, such as a key
+            // update, would still call back with it.
+            SSL_set_msg_callback(tls, None);
+            SSL_CTX_callback_ctrl(context.0, SET_NAME_CALLBACK, None);
             let retrying = ERR_peek_last_error() & 0x7F_FFFF == ECH_REQUIRED_ALERT;
             let (mut inner, mut outer) = (ptr::null_mut(), ptr::null_mut());
             let status = SSL_ech_get1_status(tls, &mut inner, &mut outer);
@@ -611,10 +679,7 @@ impl TlsStream {
                 // The app checked the certificate for the outer name and stopped to retry
                 // with the proxy's key, as ECH prescribes.
                 if keys.is_some() && status == ECH_STATUS_GREASE && retrying {
-                    return Err(io::Error::other(format!(
-                        "{ECH_RETRY_SENT}: the app used an ECH key the proxy cannot read (outer name {}); it was sent the proxy's key to reconnect",
-                        name.as_deref().unwrap_or("unknown")
-                    )));
+                    return Err(ech_retry_sent(name.as_deref().unwrap_or("unknown")));
                 }
                 // An alert about the certificate means the app does not trust the inspection CA.
                 let hint = if reason.contains("alert")
@@ -662,46 +727,180 @@ impl TlsStream {
 
     /// Verifies the origin against OpenSSL's default trust paths or a supplied CA bundle.
     /// The inspection CA must be kept out of that trust store.
+    #[cfg(test)]
     pub fn connect(socket: TcpStream, host: &str, ca_bundle: Option<&CStr>) -> io::Result<Self> {
         Self::connect_offering(socket, host, ca_bundle, HTTP_1_1)
     }
 
+    #[cfg(test)]
     fn connect_offering(
         socket: TcpStream,
         host: &str,
         ca_bundle: Option<&CStr>,
         alpn: &[u8],
     ) -> io::Result<Self> {
+        Self::handshake(socket, &origin_name(host)?, ca_bundle, alpn, None)
+            .map_err(|failed| failed.error)
+    }
+
+    /// Connects to the server, offering HTTP/2 when `h2` is set. With `ech`, the server's
+    /// published ECHConfigList, the server name travels encrypted. A server that answers with
+    /// a newer key is tried once more with it; one that proves its public name and declines
+    /// ECH is reached without it, as RFC 9849 allows. Other failures do not fall back.
+    pub fn connect_origin(
+        socket: TcpStream,
+        host: &str,
+        ca_bundle: Option<&CStr>,
+        h2: bool,
+        ech: Option<&[u8]>,
+    ) -> io::Result<(Self, OriginEch)> {
         let name = origin_name(host)?;
+        let alpn = if h2 { H2_OR_HTTP_1_1 } else { HTTP_1_1 };
+        let Some(list) = ech.filter(|list| !list.is_empty()) else {
+            return Self::handshake(socket, &name, ca_bundle, alpn, None)
+                .map(|stream| (stream, OriginEch::Unavailable))
+                .map_err(|failed| failed.error);
+        };
+        let peer = socket.peer_addr()?;
+        let timeouts = (socket.read_timeout()?, socket.write_timeout()?);
+        let reconnect = || -> io::Result<TcpStream> {
+            let socket = TcpStream::connect_timeout(&peer, std::time::Duration::from_secs(15))?;
+            socket.set_read_timeout(timeouts.0)?;
+            socket.set_write_timeout(timeouts.1)?;
+            Ok(socket)
+        };
+        let without_ech = |outcome| {
+            Self::handshake(reconnect()?, &name, ca_bundle, alpn, None)
+                .map(|stream| (stream, outcome))
+                .map_err(|failed| failed.error)
+        };
+        match Self::handshake(socket, &name, ca_bundle, alpn, Some(list)) {
+            Ok(stream) => Ok((stream, OriginEch::Accepted)),
+            Err(Failed {
+                retry: Some(retry), ..
+            }) => match Self::handshake(reconnect()?, &name, ca_bundle, alpn, Some(&retry)) {
+                Ok(stream) => Ok((stream, OriginEch::AcceptedOnRetry)),
+                // Retry configs without a supported one mean the server turned ECH off.
+                Err(Failed { unusable: true, .. }) => without_ech(OriginEch::Declined),
+                Err(failed) => Err(failed.error),
+            },
+            Err(Failed { declined: true, .. }) => without_ech(OriginEch::Declined),
+            // Clients ignore configs they do not support, as if none were published.
+            Err(Failed { unusable: true, .. }) => without_ech(OriginEch::Unavailable),
+            Err(failed) => Err(failed.error),
+        }
+    }
+
+    fn handshake(
+        socket: TcpStream,
+        name: &CStr,
+        ca_bundle: Option<&CStr>,
+        alpn: &[u8],
+        ech: Option<&[u8]>,
+    ) -> Result<Self, Failed> {
+        let plain = |error| Failed {
+            error,
+            retry: None,
+            declined: false,
+            unusable: false,
+        };
         unsafe {
             ERR_clear_error();
-            let context = Self::context(TLS_client_method())?;
-            configure_origin_trust(&context, ca_bundle, alpn)?;
-            let stream = Self::session(&context, socket)?;
+            let context = Self::context(TLS_client_method()).map_err(plain)?;
+            configure_origin_trust(&context, ca_bundle, alpn).map_err(plain)?;
+            let stream = Self::session(&context, socket).map_err(plain)?;
             let tls = stream.tls.0;
-            configure_origin_name(tls, &name)?;
+            configure_origin_name(tls, name).map_err(plain)?;
+            if let Some(list) = ech {
+                // Every ECH server speaks TLS 1.3. Cloudflare rejects OpenSSL's ECH hello
+                // with illegal_parameter while it also offers TLS 1.2.
+                const SET_MIN_PROTOCOL_VERSION: c_int = 123;
+                const TLS_1_3: c_long = 0x0304;
+                if SSL_ctrl(tls, SET_MIN_PROTOCOL_VERSION, TLS_1_3, ptr::null_mut()) != 1 {
+                    return Err(plain(io::Error::other("Could not require TLS 1.3 for ECH")));
+                }
+                if SSL_set1_ech_config_list(tls, list.as_ptr(), list.len()) != 1 {
+                    let mut failed = plain(io::Error::other(
+                        "The server's published ECH config could not be used",
+                    ));
+                    failed.unusable = true;
+                    return Err(failed);
+                }
+            }
             ERR_clear_error();
             let result = SSL_connect(tls);
             let error = (result != 1).then(|| SSL_get_error(tls, result));
-            let verification = SSL_get_verify_result(tls);
-            if verification != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Upstream certificate verification failed ({verification})"),
-                ));
-            }
-            if let Some(error) = error {
-                let reason = ERR_reason_error_string(ERR_peek_last_error());
-                let detail = if reason.is_null() {
+            // Read the reason now: the ECH status query below can add its own error.
+            let reason = error.map(|error| {
+                let reason = ERR_reason_error_string(ERR_peek_error());
+                if reason.is_null() {
                     format!("SSL error {error}")
                 } else {
                     CStr::from_ptr(reason).to_string_lossy().into_owned()
-                };
-                return Err(io::Error::other(format!(
+                }
+            });
+            let verification = SSL_get_verify_result(tls);
+            if verification != 0 {
+                return Err(plain(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Upstream certificate verification failed ({verification})"),
+                )));
+            }
+            let status = if ech.is_some() {
+                let (mut inner, mut outer) = (ptr::null_mut(), ptr::null_mut());
+                let status = SSL_ech_get1_status(tls, &mut inner, &mut outer);
+                taken(inner);
+                taken(outer);
+                Some(status)
+            } else {
+                None
+            };
+            if let Some(detail) = reason {
+                let mut failed = plain(io::Error::other(format!(
                     "Upstream TLS handshake failed ({detail})"
+                )));
+                if status.is_some_and(|status| status != ECH_STATUS_SUCCESS) {
+                    let (mut list, mut length) = (ptr::null_mut(), 0);
+                    if SSL_ech_get1_retry_config(tls, &mut list, &mut length) == 1
+                        && !list.is_null()
+                    {
+                        let retry = std::slice::from_raw_parts(list, length).to_vec();
+                        CRYPTO_free(list.cast(), ptr::null(), 0);
+                        failed.retry = (!retry.is_empty()).then_some(retry);
+                    }
+                    // Only a server that proved the public name can turn ECH off; a connection
+                    // reset by the network cannot.
+                    failed.declined = failed.retry.is_none()
+                        && status == Some(ECH_STATUS_FAILED)
+                        && !SSL_get0_peer_certificate(tls).is_null();
+                }
+                return Err(failed);
+            }
+            if status.is_some_and(|status| status != ECH_STATUS_SUCCESS) {
+                return Err(plain(io::Error::other(
+                    "Upstream TLS handshake ended without ECH",
                 )));
             }
             Ok(stream)
+        }
+    }
+
+    /// Sets how long one blocking read or write may take.
+    pub fn set_timeouts(
+        &self,
+        read: std::time::Duration,
+        write: std::time::Duration,
+    ) -> io::Result<()> {
+        self.socket.set_read_timeout(Some(read))?;
+        self.socket.set_write_timeout(Some(write))
+    }
+
+    /// Whether the server chose HTTP/2.
+    pub fn h2(&self) -> bool {
+        let (mut protocol, mut length) = (ptr::null(), 0);
+        unsafe {
+            SSL_get0_alpn_selected(self.tls.0, &mut protocol, &mut length);
+            !protocol.is_null() && std::slice::from_raw_parts(protocol, length as usize) == b"h2"
         }
     }
 
@@ -746,7 +945,10 @@ impl TlsStream {
         match unsafe { SSL_get_error(self.tls.0, result) } {
             2 | 3 => Err(io::ErrorKind::WouldBlock.into()),
             6 if reading => Ok(0),
-            _ => Err(io::Error::other("TLS transfer failed")),
+            _ => Err(io::Error::other(format!(
+                "TLS transfer failed ({})",
+                last_error()
+            ))),
         }
     }
 }
@@ -809,10 +1011,10 @@ impl TlsStream {
             SSL_ctrl(self.tls.0, SET_MODE, PARTIAL_AND_MOVING, ptr::null_mut());
             SSL_set_options(self.tls.0, IGNORE_UNEXPECTED_EOF);
         }
-        self._socket.set_nonblocking(true)?;
+        self.socket.set_nonblocking(true)?;
         Ok(AsyncTls {
             // SAFETY: the descriptor belongs to `stream`, which is dropped after `readiness`.
-            readiness: unsafe { tokio::io::unix::AsyncFd::register(self._socket.as_raw_fd()) }?,
+            readiness: unsafe { tokio::io::unix::AsyncFd::register(self.socket.as_raw_fd()) }?,
             stream: self,
         })
     }

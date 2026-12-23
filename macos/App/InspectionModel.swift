@@ -58,7 +58,10 @@ final class InspectionModel {
     private(set) var enabled = UserDefaults.standard.bool(forKey: "HTTPSInspectionEnabled")
     private(set) var nodeTrust = UserDefaults.standard.bool(forKey: "NodeTrustEnabled")
     private var nodeResult: NodeTrust.Result = .off
+    private var pythonTrust = UserDefaults.standard.bool(forKey: "PythonTrustEnabled")
+    private var pythonResult: NodeTrust.Result = .off
     private var uvTrust = UserDefaults.standard.bool(forKey: "UvTrustEnabled")
+    private var certifiCheckedAt = ContinuousClock.now
     private lazy var uvResult = uvTrust ? UvTrust.configure(true) : .off
 
     init(client: VaultClient, monitoring: MonitoringModel) {
@@ -104,6 +107,13 @@ final class InspectionModel {
         syncNodeTrust()
     }
 
+    /// Turns the Python setup on or off. While on, it follows certificate changes.
+    func setPythonTrust(_ value: Bool) {
+        pythonTrust = value
+        UserDefaults.standard.set(value, forKey: "PythonTrustEnabled")
+        syncNodeTrust()
+    }
+
     func setUvTrust(_ enabled: Bool) {
         uvResult = UvTrust.configure(enabled)
         guard enabled || uvResult != .failed else { return }
@@ -111,6 +121,7 @@ final class InspectionModel {
         UserDefaults.standard.set(enabled, forKey: "UvTrustEnabled")
     }
 
+    /// Brings the Node.js and Python setups in line with their switches and the certificate.
     private func syncNodeTrust() {
         if !nodeTrust {
             nodeResult = NodeTrust.disable()
@@ -120,6 +131,69 @@ final class InspectionModel {
             // The certificate is gone, so nothing should point at it.
             nodeResult = NodeTrust.disable()
         }
+        if !pythonTrust {
+            CertifiLinks.sync(bundle: nil)
+            pythonResult = PythonTrust.disable()
+        } else if let bytes = certificate {
+            pythonResult = PythonTrust.enable(certificate: bytes)
+            syncCertifi()
+        } else if unlocked {
+            CertifiLinks.sync(bundle: nil)
+            pythonResult = PythonTrust.disable()
+        }
+    }
+
+    /// The Python bundle when it is in place, for certifi links to point at.
+    private var certifiBundle: URL? {
+        guard pythonTrust, certificate != nil,
+              FileManager.default.fileExists(atPath: PythonTrust.bundle.path)
+        else { return nil }
+        return PythonTrust.bundle
+    }
+
+    private func syncCertifi() {
+        certifiCheckedAt = .now
+        CertifiLinks.sync(bundle: certifiBundle)
+    }
+
+    /// Adds Python environments whose certifi bundle should be the Python bundle.
+    func chooseCertifi() async {
+        guard unlocked, !busy else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.showsHiddenFiles = true
+        panel.message = String(localized: "Choose a virtual environment, a project folder with .venv, or uv’s tools folder.")
+        let tools = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/uv/tools")
+        panel.directoryURL = FileManager.default.fileExists(atPath: tools.path)
+            ? tools : FileManager.default.homeDirectoryForCurrentUser
+        guard await panel.begin() == .OK else { return }
+        addCertifi(panel.urls.flatMap { CertifiLinks.locate(in: $0) })
+    }
+
+    /// Adds the environment at a pasted path.
+    func addCertifi(path: String) {
+        guard unlocked, !busy else { return }
+        addCertifi(CertifiLinks.locate(path: path))
+    }
+
+    private func addCertifi(_ found: [URL]) {
+        if found.isEmpty {
+            status = String(localized: "No certifi package was found at that location.")
+            return
+        }
+        _ = CertifiLinks.add(found)
+        // The bundle may have been removed while no environment needed it.
+        if pythonTrust, let bytes = certificate {
+            pythonResult = PythonTrust.enable(certificate: bytes)
+        }
+        syncCertifi()
+        status = ""
+    }
+
+    func removeCertifi(_ path: String) {
+        CertifiLinks.remove(path)
     }
 
     private func setCertificate(_ bytes: Data?) {
@@ -259,6 +333,10 @@ final class InspectionModel {
                 case .export, .remove: status = ""
                 }
             }
+            if action == .rotate {
+                // Node.js and similar tools read the CA file only at launch.
+                status += " " + String(localized: "Restart apps and command-line tools that are already running so they use the new certificate.")
+            }
         } catch {
             status = String(localized: "The public certificate could not be exported.")
         }
@@ -330,18 +408,26 @@ final class InspectionModel {
 
     func state() -> Data? {
         refreshTrust()
+        // A certifi update replaces the link; it is put back within a few seconds.
+        if ContinuousClock.now - certifiCheckedAt > .seconds(3) {
+            syncCertifi()
+        }
         return try? JSONEncoder().encode(State(
             unlocked: unlocked,
             hasCertificate: certificate != nil,
-            publicCertificate: certificate?.base64EncodedString(),
+            certificateOutdated: certificate.map(Self.lacksKeyIdentifier) ?? false,
             trust: trust,
             enabled: enabled,
             nodeTrust: nodeTrust,
             nodeState: nodeTrust && certificate == nil ? .off : nodeResult,
             nodeTarget: NodeTrust.target,
+            pythonTrust: pythonTrust,
+            pythonState: pythonTrust && certificate == nil ? .off : pythonResult,
+            pythonTarget: PythonTrust.target,
             uvTrust: uvTrust,
             uvState: uvResult,
             uvTarget: UvTrust.target,
+            certifi: CertifiLinks.entries(bundle: certifiBundle),
             busy: busy,
             status: status,
             dirty: exceptions != saved,
@@ -354,18 +440,30 @@ final class InspectionModel {
         let name: String
     }
 
+    /// Certificates made before key identifiers were added; strict verifiers reject them.
+    private static func lacksKeyIdentifier(_ der: Data) -> Bool {
+        guard let certificate = SecCertificateCreateWithData(nil, der as CFData) else { return false }
+        let keys = [kSecOIDSubjectKeyIdentifier] as CFArray
+        let values = SecCertificateCopyValues(certificate, keys, nil) as? [String: Any]
+        return values?[kSecOIDSubjectKeyIdentifier as String] == nil
+    }
+
     private struct State: Encodable {
         let unlocked: Bool
         let hasCertificate: Bool
-        let publicCertificate: String?
+        let certificateOutdated: Bool
         let trust: InspectionTrust
         let enabled: Bool
         let nodeTrust: Bool
         let nodeState: NodeTrust.Result
         let nodeTarget: String
+        let pythonTrust: Bool
+        let pythonState: NodeTrust.Result
+        let pythonTarget: String
         let uvTrust: Bool
         let uvState: NodeTrust.Result
         let uvTarget: String
+        let certifi: [CertifiLinks.Entry]
         let busy: Bool
         let status: String
         let dirty: Bool

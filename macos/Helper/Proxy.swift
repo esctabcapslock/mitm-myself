@@ -11,7 +11,6 @@ final class Proxy: @unchecked Sendable {
     private let control: ControlServer
     private let user: uid_t
     private let destinationOverride: sockaddr_storage?
-    private let limit = DispatchSemaphore(value: 256)
     #if CONNECTION_DIAGNOSTICS
         private let log = Logger(subsystem: "org.mitmmyself", category: "connection-diagnostics")
     #endif
@@ -20,6 +19,8 @@ final class Proxy: @unchecked Sendable {
     static let vaultIdentifier = "org.mitmmyself.Vault"
     private let vaultRequirement: String?
     private let flowIDs = FlowIDs()
+    /// Relays passed-through connections without a thread each.
+    private let pump = Pump()
 
     init(settings: Settings, control: ControlServer, user: uid_t, destinationOverride: sockaddr_storage?,
          vaultRequirement: String? = nil)
@@ -56,18 +57,16 @@ final class Proxy: @unchecked Sendable {
             while true {
                 var peer = sockaddr_storage()
                 var peerLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
-                limit.wait()
                 let client = withUnsafeMutablePointer(to: &peer) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &peerLength) }
                 }
                 guard client >= 0 else {
-                    limit.signal()
+                    pauseAfterAcceptFailure()
                     continue
                 }
                 let address = peer
                 Thread.detachNewThread {
                     self.handle(client, peer: address)
-                    self.limit.signal()
                 }
             }
         }
@@ -92,17 +91,11 @@ final class Proxy: @unchecked Sendable {
         return ("Unverified: \(app)", false)
     }
 
-    /// Takes a flow from the tunnel. Returns false if too many connections are in progress.
+    /// Takes a flow from the tunnel. Like the system, it sets no connection limit, so idle
+    /// connections an app keeps open never lock out new ones.
     func submit(_ client: Int32, source: sockaddr_storage, destination: sockaddr_storage) -> Bool {
-        guard limit.wait(timeout: .now()) == .success else {
-            #if CONNECTION_DIAGNOSTICS
-                log.error("TCP flow rejected: helper connection limit reached (256)")
-            #endif
-            return false
-        }
         Thread.detachNewThread {
             self.handle(client, peer: source, known: destination)
-            self.limit.signal()
         }
         return true
     }
@@ -255,104 +248,9 @@ final class Proxy: @unchecked Sendable {
             #endif
             return reset(client)
         }
-        defer {
-            close(client)
-            close(origin)
-        }
-        var upload = RelayDirection()
-        var download = RelayDirection()
         let announce = detailAnnouncer(report)
-        var hello: [UInt8] = []
-        var helloReads = 0
-        var helloPending = announce != nil
-        var lastReport = DispatchTime.now().uptimeNanoseconds
-        while !upload.finished || !download.finished {
-            var descriptors = [
-                pollfd(fd: client, events: upload.readEvent | download.writeEvent, revents: 0),
-                pollfd(fd: origin, events: download.readEvent | upload.writeEvent, revents: 0),
-            ]
-            for index in descriptors.indices where descriptors[index].events == 0 {
-                descriptors[index].fd = -1
-            }
-            let ready = poll(&descriptors, 2, 1000)
-            if ready < 0 {
-                if errno == EINTR {
-                    continue
-                }
-                break
-            }
-            if ready > 0 {
-                guard upload.move(from: client, to: origin, input: descriptors[0].revents, output: descriptors[1].revents),
-                      download.move(from: origin, to: client, input: descriptors[1].revents, output: descriptors[0].revents)
-                else { break }
-                // The server's first record can arrive in pieces, so collect a few before giving up.
-                if helloPending, download.reads != helloReads {
-                    helloReads = download.reads
-                    hello += download.buffer.prefix(download.end)
-                    if let announce, let detail = ServerHello.describe(hello) {
-                        announce(detail)
-                        helloPending = false
-                    } else if hello.count >= 4096 {
-                        helloPending = false
-                    }
-                }
-            }
-            let now = DispatchTime.now().uptimeNanoseconds
-            if now - lastReport >= 30_000_000_000 {
-                reportUsage(report, (upload.bytes, download.bytes))
-                upload.bytes = 0
-                download.bytes = 0
-                lastReport = now
-            }
-        }
-        reportUsage(report, (upload.bytes, download.bytes))
-    }
-
-    private struct RelayDirection {
-        var buffer = [UInt8](repeating: 0, count: 16384)
-        var offset = 0
-        var end = 0
-        var finished = false
-        var bytes: UInt64 = 0
-        /// How many reads have filled the buffer.
-        var reads = 0
-
-        var readEvent: Int16 {
-            !finished && offset == end ? Int16(POLLIN) : 0
-        }
-
-        var writeEvent: Int16 {
-            offset < end ? Int16(POLLOUT) : 0
-        }
-
-        mutating func move(from source: Int32, to target: Int32, input: Int16, output: Int16) -> Bool {
-            let fault = Int16(POLLERR | POLLNVAL)
-            let readable = Int16(POLLIN | POLLHUP)
-            if readEvent != 0, input & (readable | fault) != 0 {
-                let count = recv(source, &buffer, buffer.count, MSG_DONTWAIT)
-                if count == 0 {
-                    finished = true
-                    shutdown(target, SHUT_WR)
-                } else if count > 0 {
-                    offset = 0
-                    end = count
-                    reads += 1
-                } else if errno != EAGAIN, errno != EINTR {
-                    return false
-                }
-            }
-            if writeEvent != 0, output & Int16(POLLOUT | POLLHUP | POLLERR | POLLNVAL) != 0 {
-                let written = buffer.withUnsafeBytes {
-                    send(target, $0.baseAddress.map { $0 + offset }, end - offset, MSG_DONTWAIT)
-                }
-                if written > 0 {
-                    offset += written
-                    bytes += UInt64(written)
-                } else if written == 0 || (errno != EAGAIN && errno != EINTR) {
-                    return false
-                }
-            }
-            return true
+        pump.add(client: client, origin: origin, announce: announce) { [self] up, down in
+            reportUsage(report, (up, down))
         }
     }
 

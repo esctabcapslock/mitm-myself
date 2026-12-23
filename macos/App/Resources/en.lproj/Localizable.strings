@@ -70,6 +70,7 @@
 "Recent Connections" = "Recent Connections";
 "Refresh History" = "Refresh History";
 "Regular expressions" = "Regular expressions";
+"Restart apps and command-line tools that are already running so they use the new certificate." = "Restart apps and command-line tools that are already running so they use the new certificate.";
 "Remove Certificate" = "Remove Certificate";
 "Replace Certificate" = "Replace Certificate";
 "Replacement Rules" = "Replacement Rules";
@@ -226,3 +227,5 @@
 "Could not set trust. Set it to Always Trust in Keychain Access." = "Could not set trust. Set it to Always Trust in Keychain Access.";
 "Could not block this domain." = "Could not block this domain.";
 "Saved. The monitoring helper has not received the update." = "Saved. The monitoring helper has not received the update.";
+"Choose a virtual environment, a project folder with .venv, or uv’s tools folder." = "Choose a virtual environment, a project folder with .venv, or uv’s tools folder.";
+"No certifi package was found at that location." = "No certifi package was found at that location.";

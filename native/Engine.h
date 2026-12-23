@@ -12,6 +12,7 @@ int32_t engine_hits(const Engine *, const uint8_t *, size_t);
 typedef struct Vault Vault;
 Vault *vault_open(const char *, const uint8_t key[32]);
 void vault_free(Vault *);
+void vault_record_panics(const char *path);
 char *vault_command(Vault *, const char *, const uint8_t *, size_t);
 void vault_release(char *);
 typedef struct HttpsExchange HttpsExchange;

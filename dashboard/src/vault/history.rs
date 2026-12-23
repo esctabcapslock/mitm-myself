@@ -6,53 +6,6 @@ use super::*;
 pub(super) const CLOSED_BEFORE_DATA: &str = "closed-before-data";
 
 impl Vault {
-    pub(super) fn requests_ui(&self, ui: &mut egui::Ui, free: bool) {
-        let Some(certificate) = self
-            .inspection
-            .as_ref()
-            .and_then(|state| state.public_certificate.as_deref())
-            .filter(|value| {
-                !value.is_empty()
-                    && value.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
-                    })
-            })
-        else {
-            return;
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Python requests").strong());
-            if ui
-                .add_enabled(
-                    free,
-                    egui::Button::new(self.labeled(icons::COPY, "Copy setup command")),
-                )
-                .on_hover_text(self.text("Run in your script’s Python environment to create requests-ca.pem. After replacing the local CA, move the old file and export again."))
-                .clicked()
-            {
-                ui.ctx().copy_text(format!(
-                    r#"python3 -c 'import base64, os, pathlib, requests, ssl
-source = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or requests.certs.where()
-bundle = pathlib.Path(source).read_bytes()
-certificate = ssl.DER_cert_to_PEM_cert(base64.b64decode("{certificate}"))
-with open("requests-ca.pem", "xb") as output:
-    output.write(bundle.rstrip() + b"\n" + certificate.encode("ascii"))
-print("Created requests-ca.pem")'"#,
-                ));
-            }
-            if ui
-                .button(self.labeled(icons::COPY, "Copy run command"))
-                .on_hover_text(self.text("Replace your_script.py with your script path."))
-                .clicked()
-            {
-                ui.ctx().copy_text(
-                    r#"env REQUESTS_CA_BUNDLE="$PWD/requests-ca.pem" python3 your_script.py"#
-                        .into(),
-                );
-            }
-        });
-    }
-
     /// Apps whose inspection failed in recent history, each with a one-click exclusion.
     pub(super) fn failed_apps_ui(
         &self,
@@ -121,7 +74,12 @@ print("Created requests-ca.pem")'"#,
         }
         let short = detail
             .split(" · ")
-            .filter(|part| part.starts_with("HTTP") || part.starts_with("TLS") || *part == "QUIC")
+            .filter(|part| {
+                part.starts_with("HTTP")
+                    || part.starts_with("TLS")
+                    || *part == "QUIC"
+                    || *part == "WebSocket"
+            })
             .take(2)
             .map(pretty)
             .collect::<Vec<_>>()
@@ -138,6 +96,73 @@ print("Created requests-ca.pem")'"#,
             _ => transport.to_owned(),
         };
         (label.clone(), label)
+    }
+
+    /// Filter field: a search icon, the text, a match count, and a clear button.
+    fn history_filter_ui(
+        &self,
+        ui: &mut egui::Ui,
+        filter: &mut String,
+        width: f32,
+        shown: usize,
+        total: usize,
+    ) {
+        let colors = theme::palette(ui);
+        egui::Frame::new()
+            .fill(colors.tile)
+            .stroke(egui::Stroke::new(1.0, colors.border))
+            .corner_radius(theme::RADIUS_SMALL)
+            .inner_margin(egui::Margin::symmetric(8, 0))
+            .show(ui, |ui| {
+                // The frame adds its margin and stroke around this.
+                ui.set_width(width - 18.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.label(egui::RichText::new(icons::FUNNEL).color(colors.muted));
+                    ui.add_space(4.0);
+                    // The count and clear button keep their space so the field never shifts.
+                    let tail = 28.0 + 96.0;
+                    let field = ui.add(
+                        egui::TextEdit::singleline(filter)
+                            .id_salt("history-filter")
+                            .hint_text(self.text("Filter by app, domain, or IP"))
+                            .frame(egui::Frame::NONE)
+                            .min_size(egui::vec2(0.0, 28.0))
+                            .align(egui::Align2::LEFT_CENTER)
+                            .desired_width((ui.available_width() - tail).max(60.0)),
+                    );
+                    field.on_hover_text(self.text(
+                        "Words must all match. app: or host: limits a word to apps or addresses; a leading - hides matches.",
+                    ));
+                    let active = !filter.trim().is_empty();
+                    if active && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        filter.clear();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if components::tool_button(
+                            ui,
+                            active,
+                            icons::X,
+                            self.text("Clear Filter"),
+                            None,
+                        )
+                        .clicked()
+                        {
+                            filter.clear();
+                        }
+                        if active {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{shown}{}{total}",
+                                    self.text(" of ")
+                                ))
+                                .small()
+                                .color(colors.muted),
+                            );
+                        }
+                    });
+                });
+            });
     }
 
     /// Per-row menu: copy, block, exclude, and open details.
@@ -203,6 +228,22 @@ print("Created requests-ca.pem")'"#,
                 *action = Some(RowAction::Exclude(app.to_owned()));
                 ui.close();
             }
+            ui.separator();
+            if ui
+                .button(self.labeled(icons::FUNNEL, "Show only this app"))
+                .clicked()
+            {
+                *action = Some(RowAction::Filter(format!("app:{app}")));
+                ui.close();
+            }
+            if !endpoint.is_empty()
+                && ui
+                    .button(self.labeled(icons::FUNNEL, "Show only this address"))
+                    .clicked()
+            {
+                *action = Some(RowAction::Filter(format!("host:{endpoint}")));
+                ui.close();
+            }
             if flow_id.is_some() {
                 ui.separator();
                 if ui
@@ -242,6 +283,10 @@ print("Created requests-ca.pem")'"#,
                 self.row_notice = Some((Tone::Good, self.text("Copied.").to_owned()));
             }
             RowAction::Block(domain) => self.send(Operation::BlockDomain, domain.as_bytes()),
+            RowAction::Filter(filter) => {
+                self.history_filter = filter;
+                self.history_limit = HISTORY_PAGE_SIZE;
+            }
             RowAction::Exclude(app) => {
                 self.send(Operation::ExcludeApp, app.as_bytes());
                 self.row_notice_at = Some(Instant::now());
@@ -257,30 +302,20 @@ print("Created requests-ca.pem")'"#,
     pub(super) fn history_ui(&mut self, ui: &mut egui::Ui) {
         self.connection_panel(ui);
         let Some(history) = &self.history else { return };
-        let all = self.text("All Apps");
-        let selected = self
-            .history_app
-            .as_deref()
-            .map_or(all, |app| history.app_name(app));
-        let apps: BTreeSet<_> = history
-            .recent
-            .iter()
-            .map(|row| (history.app_name(&row.1), row.1.as_str()))
-            .collect();
-        let mut selection = self.history_app.clone();
         let free = !self.busy;
         let has_history = !history.recent.is_empty();
         let (mut refresh, mut clear) = (false, false);
+        let mut filter = self.history_filter.clone();
+        let total = history.recent.len();
+        let shown = history
+            .recent
+            .iter()
+            .filter(|row| row_matches(&filter, history, row))
+            .count();
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("history-app")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selection, None, all);
-                    for (name, identifier) in apps {
-                        ui.selectable_value(&mut selection, Some(identifier.to_owned()), name)
-                            .on_hover_text(identifier);
-                    }
-                });
+            // Two buttons and their spacing sit at the right.
+            let field_width = (ui.available_width() - 2.0 * 30.0 - 3.0 * GAP).max(160.0);
+            self.history_filter_ui(ui, &mut filter, field_width, shown, total);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 clear = components::icon_button(
                     ui,
@@ -296,8 +331,8 @@ print("Created requests-ca.pem")'"#,
                 );
             });
         });
-        if selection != self.history_app {
-            self.history_app = selection;
+        if filter != self.history_filter {
+            self.history_filter = filter;
             self.history_limit = HISTORY_PAGE_SIZE;
         }
         if history.recent.len() >= 120 {
@@ -311,9 +346,13 @@ print("Created requests-ca.pem")'"#,
         let rows = history
             .recent
             .iter()
-            .filter(|row| self.history_app.as_ref().is_none_or(|app| *app == row.1));
+            .filter(|row| row_matches(&self.history_filter, history, row));
         if rows.clone().next().is_none() {
-            ui.label(self.text("No connections recorded."));
+            ui.label(if has_history {
+                self.text("No connections match the filter.")
+            } else {
+                self.text("No connections recorded.")
+            });
             if refresh {
                 self.send(Operation::History, &[]);
             }
@@ -345,7 +384,7 @@ print("Created requests-ca.pem")'"#,
                     for row in rows.clone().take(self.history_limit) {
                         self.connection_row_ui(ui, row, history, now, &mut action);
                     }
-                    if self.history_app.is_none() && !history.stats.is_empty() {
+                    if self.history_filter.trim().is_empty() && !history.stats.is_empty() {
                         egui::CollapsingHeader::new(self.text("Connections by IP and Protocol"))
                             .show(ui, |ui| {
                                 for (ip, transport, count) in &history.stats {
@@ -546,5 +585,78 @@ print("Created requests-ca.pem")'"#,
                 },
             );
         });
+    }
+}
+
+/// Whether a row passes the history filter.
+fn row_matches(filter: &str, history: &Snapshot, row: &Connection) -> bool {
+    filter_matches(filter, &row.1, history.app_name(&row.1), &row.2, &row.3)
+}
+
+/// Every word must match, ignoring case. `app:` and `host:` narrow a word to apps or
+/// addresses, and a leading `-` turns a word into an exclusion.
+fn filter_matches(filter: &str, app: &str, app_name: &str, host: &str, ip: &str) -> bool {
+    filter.split_whitespace().all(|word| {
+        let (exclude, word) = match word.strip_prefix('-') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            _ => (false, word),
+        };
+        let (fields, needle): (&[&str], &str) = if let Some(rest) = word.strip_prefix("app:") {
+            (&[app, app_name], rest)
+        } else if let Some(rest) = word.strip_prefix("host:") {
+            (&[host, ip], rest)
+        } else {
+            (&[app, app_name, host, ip], word)
+        };
+        let needle = needle.to_lowercase();
+        let found = fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(&needle));
+        found != exclude
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_matches;
+
+    const APP: &str = "org.example.browser";
+    const NAME: &str = "Example Browser";
+
+    fn matches(filter: &str, host: &str) -> bool {
+        filter_matches(filter, APP, NAME, host, "192.0.2.10")
+    }
+
+    #[test]
+    fn words_search_apps_and_addresses_ignoring_case() {
+        assert!(matches("", "api.example.com"));
+        assert!(matches("browser", "api.example.com"));
+        assert!(matches("EXAMPLE.COM", "api.example.com"));
+        assert!(matches("192.0.2", ""));
+        assert!(!matches("other", "api.example.com"));
+    }
+
+    #[test]
+    fn every_word_must_match() {
+        assert!(matches("browser api", "api.example.com"));
+        assert!(!matches("browser cdn", "api.example.com"));
+    }
+
+    #[test]
+    fn prefixes_narrow_a_word_to_one_field() {
+        assert!(matches("app:org.example.browser", "api.example.com"));
+        assert!(!matches("app:api", "api.example.com"));
+        assert!(matches("host:api", "api.example.com"));
+        assert!(!matches("host:browser", "api.example.com"));
+        assert!(matches("host:192.0.2.10", ""));
+    }
+
+    #[test]
+    fn a_leading_dash_excludes_matches() {
+        assert!(!matches("-api", "api.example.com"));
+        assert!(matches("-cdn", "api.example.com"));
+        assert!(!matches("-app:browser", "api.example.com"));
+        // A lone dash is an ordinary word.
+        assert!(!matches("-", "api.example.com"));
     }
 }

@@ -72,7 +72,7 @@ else
     mkdir -p "$bundle/Contents/Frameworks"
     swiftc -O -swift-version 6 -target "$(uname -m)-apple-macos13.0" -emit-library \
         -module-cache-path build/module-cache macos/Vault/{Protocol,Client}.swift \
-        macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,InspectionModel,NodeTrust,UvTrust,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift \
+        macos/Shared/{FdTransfer,HelperProtocol}.swift macos/App/{VaultBridge,VaultExit,InspectionModel,CertifiLinks,NodeTrust,PythonTrust,UvTrust,ListsModel,HelperLink,MonitoringInstaller,MonitoringModel}.swift \
         -o "$bundle/Contents/Frameworks/libVaultBridge.dylib"
     ditto build/org.mitmmyself.Vault.xpc "$bundle/Contents/XPCServices/org.mitmmyself.Vault.xpc"
     if [[ "$local_build" == true ]]; then

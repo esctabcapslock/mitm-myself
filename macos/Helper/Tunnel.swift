@@ -24,6 +24,7 @@ final class Tunnel: @unchecked Sendable {
     private var utun: Int32 = -1
     private var stack: OpaquePointer?
     private var bridges: [UInt64: Bridge] = [:]
+    private var aborted: [UInt64] = []
     private let stopped = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var stopping = false
@@ -99,6 +100,11 @@ final class Tunnel: @unchecked Sendable {
                 service(stack, id)
             }
             netstack_poll(stack, Self.now())
+            // Let smoltcp emit resets before removing the sockets.
+            for id in aborted {
+                _ = netstack_release(stack, id)
+            }
+            aborted.removeAll(keepingCapacity: true)
             flushOutbound(stack)
             udp.service(mtu: Self.mtu) { packet in
                 _ = write(utun, packet, packet.count)
@@ -125,12 +131,17 @@ final class Tunnel: @unchecked Sendable {
         }
     }
 
+    private func abortFlow(_ stack: OpaquePointer, _ id: UInt64) {
+        netstack_abort(stack, id)
+        aborted.append(id)
+    }
+
     private func acceptFlows(_ stack: OpaquePointer) {
         var flow = NetFlow()
         while netstack_accept(stack, &flow) {
             var pair: [Int32] = [0, 0]
             guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
-                netstack_abort(stack, flow.id)
+                abortFlow(stack, flow.id)
                 continue
             }
             for fd in pair {
@@ -149,7 +160,7 @@ final class Tunnel: @unchecked Sendable {
             } else {
                 close(pair[0])
                 close(pair[1])
-                netstack_abort(stack, flow.id)
+                abortFlow(stack, flow.id)
             }
         }
     }
@@ -195,23 +206,18 @@ final class Tunnel: @unchecked Sendable {
             }
         }
 
-        if bridge.proxyClosed, bridge.toApp.isEmpty, bridge.closing == nil {
-            // Nothing was ever sent back: tell the app with a reset, as a blocked connection should.
-            if bridge.sentToApp {
-                netstack_close(stack, id)
-            } else {
-                netstack_abort(stack, id)
-            }
+        let proxyFinished = bridge.proxyClosed && bridge.toApp.isEmpty
+        if proxyFinished, bridge.sentToApp, bridge.closing == nil {
+            netstack_close(stack, id)
             bridge.closing = Date()
         }
+        // Reset blocked connections and peers that never finish closing.
         let expired = bridge.closing.map { Date().timeIntervalSince($0) > 30 } ?? false
-        if expired {
-            netstack_abort(stack, id)
+        let reset = expired || (proxyFinished && !bridge.sentToApp)
+        if reset {
+            abortFlow(stack, id)
         }
-        if netstack_release(stack, id) || expired {
-            if expired {
-                _ = netstack_release(stack, id)
-            }
+        if reset || netstack_release(stack, id) {
             close(bridge.fd)
             bridges[id] = nil
             return

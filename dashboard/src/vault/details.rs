@@ -139,7 +139,7 @@ impl Vault {
                 ui.add_space(GAP);
                 ui.label(
                     egui::RichText::new(
-                        self.text("Request · 10 min retention · Credentials hidden"),
+                        self.text("Request · 10 min retention · Includes credentials"),
                     )
                     .small()
                     .color(colors.muted),
@@ -304,6 +304,8 @@ impl Vault {
 const ECH_ACCEPTED: &str = "ECH accepted, outer name ";
 const ECH_GREASE: &str = "GREASE ECH";
 const ECH_RETRY_SENT: &str = "ECH retry sent";
+const ECH_TO_SERVER: &str = "ECH to server";
+const ECH_DECLINED: &str = "server declined ECH";
 const ECH_BLOCKED: &str = "Blocked after ECH";
 
 impl Vault {
@@ -323,20 +325,23 @@ impl Vault {
                 None,
             ));
         }
-        detail.split(" · ").find_map(|part| {
-            if let Some(outer) = part.strip_prefix(ECH_ACCEPTED) {
-                Some((
-                    self.text("Decrypted with the proxy's key and inspected. The connection to the server does not use ECH yet."),
-                    Some(outer),
-                ))
-            } else if part == ECH_GREASE {
-                Some((
-                    self.text("Placeholder ECH (GREASE) only; inspected under the server name the app sent."),
-                    None,
-                ))
-            } else {
-                None
-            }
-        })
+        let parts: Vec<&str> = detail.split(" · ").collect();
+        let outer = parts
+            .iter()
+            .find_map(|part| part.strip_prefix(ECH_ACCEPTED));
+        let grease = parts.contains(&ECH_GREASE);
+        let to_server = parts.contains(&ECH_TO_SERVER);
+        let declined = parts.contains(&ECH_DECLINED);
+        let explanation = match (outer.is_some(), grease, to_server, declined) {
+            (true, _, true, _) => "Decrypted with the proxy's key and inspected. The connection to the server also uses ECH.",
+            (true, _, _, true) => "Decrypted with the proxy's key and inspected. The server declined ECH, so its name was sent unencrypted.",
+            (true, ..) => "Decrypted with the proxy's key and inspected. The server publishes no ECH key, so its name was sent unencrypted.",
+            (false, true, true, _) => "Placeholder ECH (GREASE) only; inspected under the server name the app sent. The connection to the server uses ECH.",
+            (false, true, ..) => "Placeholder ECH (GREASE) only; inspected under the server name the app sent.",
+            (false, false, true, _) => "The connection to the server uses ECH, so its name is encrypted on the network.",
+            (false, false, false, true) => "The server declined ECH, so its name was sent unencrypted.",
+            _ => return None,
+        };
+        Some((self.text(explanation), outer))
     }
 }
