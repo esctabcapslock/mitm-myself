@@ -560,3 +560,30 @@ fn cached_domains_classify_new_connections() {
     assert_eq!(snapshot["recent"][0][5], "0");
     assert_eq!(snapshot["recent"][1][5], "1");
 }
+
+#[test]
+fn saving_either_kind_of_rule_keeps_the_other() {
+    let handle = unsafe { vault_open(c":memory:".as_ptr(), [7_u8; 32].as_ptr()) };
+    assert!(!handle.is_null());
+    let mut vault = unsafe { Box::from_raw(handle) };
+    let replaced = |vault: &Vault| vault.inspection.replace(b"secret").unwrap();
+    vault
+        .command("saveReplacements", &json!({"rules": "secret => hidden"}))
+        .unwrap();
+    vault
+        .command("saveRules", &json!({"rules": "token=[0-9]+"}))
+        .unwrap();
+    assert_eq!(replaced(&vault).as_deref(), Some(&b"hidden"[..]));
+    assert_eq!(vault.inspection.hits(b"token=42"), Some(1));
+
+    vault
+        .command("saveReplacements", &json!({"rules": "secret => gone"}))
+        .unwrap();
+    assert_eq!(replaced(&vault).as_deref(), Some(&b"gone"[..]));
+    assert_eq!(vault.inspection.hits(b"token=42"), Some(1));
+
+    // A rejected rule changes neither.
+    assert!(vault.command("saveRules", &json!({"rules": "("})).is_err());
+    assert_eq!(replaced(&vault).as_deref(), Some(&b"gone"[..]));
+    assert_eq!(vault.inspection.hits(b"token=42"), Some(1));
+}

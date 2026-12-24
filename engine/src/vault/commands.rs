@@ -156,12 +156,11 @@ impl Vault {
     }
 
     fn save_rules(&mut self, rules: &str) -> Result<Value, ()> {
-        let mut inspection = Engine::default();
-        if !inspection.set_rules(rules) {
+        if !Engine::default().set_rules(rules) {
             return Err(());
         }
         self.save_preference("rules", rules)?;
-        self.inspection = inspection;
+        self.inspection.set_rules(rules);
         Ok(json!(true))
     }
 
