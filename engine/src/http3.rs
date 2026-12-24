@@ -34,7 +34,7 @@ pub async fn request(
     request: Request<Bytes>,
 ) -> Result<Response<Bytes>> {
     let uri = request.uri();
-    if !crate::valid_host(host)
+    if !crate::lists::valid_host(host)
         || host.parse::<std::net::IpAddr>().is_ok()
         || uri.scheme_str() != Some("https")
         || !uri

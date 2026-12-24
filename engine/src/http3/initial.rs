@@ -223,7 +223,7 @@ fn http3_name(mut hello: &[u8]) -> Option<String> {
                 }
                 let host = std::str::from_utf8(length_prefixed(&mut names, 2)?).ok()?;
                 if !names.is_empty()
-                    || !crate::valid_host(host)
+                    || !crate::lists::valid_host(host)
                     || host.parse::<std::net::IpAddr>().is_ok()
                 {
                     return None;

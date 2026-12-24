@@ -157,7 +157,7 @@ pub fn issue_server(
     root_certificate: &[u8],
     root_key: &[u8],
 ) -> Result<Identity, CertificateError> {
-    if !crate::valid_host(host) || host.parse::<std::net::IpAddr>().is_ok() {
+    if !crate::lists::valid_host(host) || host.parse::<std::net::IpAddr>().is_ok() {
         return Err(CertificateError);
     }
     let san = CString::new(format!("DNS:{host}")).map_err(|_| CertificateError)?;

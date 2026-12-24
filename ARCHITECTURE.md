@@ -16,6 +16,34 @@
 - The macOS app is the egui dashboard. It uses a bundled Swift bridge for the signed XPC vault, helper lifecycle, and control socket. The vault owns password validation, Touch ID, and storage.
 - Pending: Linux connection capture, app attribution, and inspection. macOS still needs signed-app relay verification.
 
+## Code map
+
+| Path | Contents | Start at |
+| --- | --- | --- |
+| `engine/` | Rust engine, linked into the helper and the vault through the C ABI in `native/Engine.h` | `src/lib.rs` |
+| `dashboard/` | egui app | `src/app.rs`, `src/vault/mod.rs` |
+| `macos/App/` | Swift bridge loaded by the dashboard: vault client, helper control, trust settings | `VaultBridge.swift` |
+| `macos/Vault/` | XPC vault service | `Session.swift`, `Store.swift` |
+| `macos/Helper/` | Root network helper | `main.swift`, `Proxy.swift` |
+| `macos/Shared/` | Swift code used by more than one target | |
+| `tests/`, `scripts/` | Integration tests and probes; build, lint, and test commands | |
+
+Where to make common changes:
+
+- **Vault command:** `engine/src/vault/commands.rs`, then `macos/Vault/Protocol.swift` and `Session.swift`.
+- **Dashboard action:** the request code in `dashboard/src/vault/bridge.rs` and `macos/App/VaultBridge.swift`, and the reply in `wire.rs` and `replies.rs`.
+- **App handshake or origin connection:** `engine/src/tls/app.rs` or `origin.rs`.
+- **HTTP relay:** `engine/src/https.rs` for HTTP/1.1 and the shared entry point, `http2.rs`, or `http3.rs`.
+- **C function:** the module's `ffi.rs` or its `extern "C"` items, and `native/Engine.h`.
+- **Swift file:** `scripts/swift-sources.sh` lists the sources of each target.
+
+Engine unit tests need the OpenSSL and SQLCipher libraries:
+
+```sh
+RUSTFLAGS="-L $(pkg-config --variable=libdir openssl) -L $(pkg-config --variable=libdir sqlcipher) -lsqlcipher" \
+  cargo test --workspace --locked --target-dir target/unit-tests
+```
+
 ## Component diagram
 
 ```mermaid

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/swift-sources.sh
 
 : "${VAULT_CLIENT_REQUIREMENT:?Set the code signing requirement for the authorized client}"
 if ! pkg-config --atleast-version=3.2 openssl; then
@@ -14,7 +15,7 @@ sqlcipher_lib="$(pkg-config --variable=libdir sqlcipher)"
 crypto_lib="$(pkg-config --variable=libdir openssl)"
 swiftc -D "${MITM_BUILD_CONDITION:-STANDARD_BUILD}" -swift-version 6 -target "$(uname -m)-apple-macos13.0" \
     -module-cache-path build/module-cache -import-objc-header native/Engine.h \
-    macos/Vault/{Protocol,Network,Passphrase,TouchID,main}.swift macos/Shared/FileLimit.swift \
+    "${vault_sources[@]}" \
     -L "$sqlcipher_lib" -lsqlcipher -L "$crypto_lib" -lssl -lcrypto target/release/libegress_engine.a \
     -o "$bundle/Contents/MacOS/Vault"
 ditto macos/Vault/Resources "$bundle/Contents/Resources"
